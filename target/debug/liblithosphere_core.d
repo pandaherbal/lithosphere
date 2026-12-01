@@ -1,1 +1,0 @@
-D:\Projects\lithosphere\target\debug\liblithosphere_core.rlib: D:\Projects\lithosphere\crates\lithosphere-core\src\lib.rs D:\Projects\lithosphere\crates\lithosphere-core\src\projection.rs D:\Projects\lithosphere\crates\lithosphere-core\src\sphere.rs D:\Projects\lithosphere\crates\lithosphere-core\src\world.rs

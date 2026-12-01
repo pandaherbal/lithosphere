@@ -10,3 +10,4 @@ eframe = { version = "0.37", features = ["wgpu"] }
 glam = "0.34"
 bytemuck = { version = "1.25", features = ["derive"] }
 crossbeam-channel = "0.5"
+rfd = "0.15"

@@ -8,7 +8,7 @@ pub mod world_era_panel;
 
 use crate::app::{ActiveStage, LithosphereApp, ThemeMode, ViewMode};
 use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, Sense, Shadow, Stroke, Vec2};
-use lithosphere_core::{FlatProjection, format_lat_lon};
+use lithosphere_core::{CrustType, FlatProjection, WilsonStatus, format_lat_lon};
 
 /// Fixed width of the left stage rail (Section 8).
 pub const STAGE_RAIL_WIDTH: f32 = 48.0;
@@ -109,12 +109,15 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     style.spacing.window_margin = Margin::same(8);
     style.spacing.indent = 14.0;
     style.spacing.slider_width = 128.0;
+    style.spacing.slider_rail_height = 6.0;
 
     let mut visuals = if p.is_dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
+
+    visuals.slider_trailing_fill = true;
 
     visuals.panel_fill = p.surface;
     visuals.window_fill = p.card;
@@ -137,7 +140,13 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.5, p.ink);
     visuals.widgets.noninteractive.corner_radius = radius;
 
-    visuals.widgets.inactive.bg_fill = p.card;
+    let slider_rail_bg = if p.is_dark {
+        Color32::from_rgb(0x28, 0x33, 0x47)
+    } else {
+        Color32::from_rgb(0xDE, 0xD8, 0xCA)
+    };
+
+    visuals.widgets.inactive.bg_fill = slider_rail_bg;
     visuals.widgets.inactive.weak_bg_fill = p.input;
     visuals.widgets.inactive.bg_stroke = p.ink_stroke();
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, p.ink);
@@ -272,18 +281,13 @@ pub fn show_stage_rail(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: The
         .fill(palette.surface)
         .inner_margin(Margin::symmetric(6, 10));
 
-    egui::Panel::left("lithosphere_stage_rail")
+    let panel_resp = egui::Panel::left("lithosphere_stage_rail")
         .exact_size(STAGE_RAIL_WIDTH)
         .resizable(false)
         .show_separator_line(false)
         .frame(rail_frame)
         .show(ui, |ui| {
-            let panel_rect = ui.max_rect();
-            // Crisp 1.5px vertical ink separator along the right edge of the rail.
-            ui.painter().line_segment(
-                [panel_rect.right_top(), panel_rect.right_bottom()],
-                palette.ink_stroke(),
-            );
+            let inner_rect = ui.max_rect();
 
             ui.vertical_centered(|ui| {
                 // Brand emblem: minimal geometric meridian glyph at top of rail.
@@ -293,8 +297,8 @@ pub fn show_stage_rail(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: The
                 ui.add_space(10.0);
                 ui.painter().line_segment(
                     [
-                        Pos2::new(panel_rect.left() + 8.0, ui.cursor().top()),
-                        Pos2::new(panel_rect.right() - 8.0, ui.cursor().top()),
+                        Pos2::new(inner_rect.left() + 4.0, ui.cursor().top()),
+                        Pos2::new(inner_rect.right() - 4.0, ui.cursor().top()),
                     ],
                     palette.subtle_stroke(),
                 );
@@ -320,37 +324,12 @@ pub fn show_stage_rail(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: The
                             app.inspector_open = true;
                         }
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
+            });
 
-                // Bottom utility toggles: Layout Guides & Paper / Blueprint Dark theme.
-                let bottom_reserve = 78.0;
-                let spacer = (ui.available_height() - bottom_reserve).max(8.0);
-                ui.add_space(spacer);
-
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(panel_rect.left() + 8.0, ui.cursor().top()),
-                        Pos2::new(panel_rect.right() - 8.0, ui.cursor().top()),
-                    ],
-                    palette.subtle_stroke(),
-                );
-                ui.add_space(8.0);
-
-                let guides_resp = rail_icon_button(
-                    ui,
-                    palette,
-                    app.show_layout_guides,
-                    false,
-                    "Toggle Layout Guides (5 deg grid & +/-72 deg polar lines)",
-                    draw_guides_icon,
-                );
-                if guides_resp.clicked() {
-                    app.show_layout_guides = !app.show_layout_guides;
-                }
-
-                ui.add_space(6.0);
-
+            // Bottom utility toggles anchored cleanly inside the bottom inner margin.
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 let theme_tip = match app.theme {
                     ThemeMode::Paper => "Switch to Blueprint Dark theme",
                     ThemeMode::BlueprintDark => "Switch to Warm Drafting Paper theme",
@@ -367,8 +346,41 @@ pub fn show_stage_rail(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: The
                     app.theme = app.theme.toggled();
                     apply_theme(ui.ctx(), app.theme);
                 }
+
+                ui.add_space(4.0);
+
+                let guides_resp = rail_icon_button(
+                    ui,
+                    palette,
+                    app.show_layout_guides,
+                    false,
+                    "Toggle Layout Guides (5 deg grid & +/-72 deg polar lines)",
+                    draw_guides_icon,
+                );
+                if guides_resp.clicked() {
+                    app.show_layout_guides = !app.show_layout_guides;
+                }
+
+                ui.add_space(6.0);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(inner_rect.left() + 4.0, ui.cursor().bottom()),
+                        Pos2::new(inner_rect.right() - 4.0, ui.cursor().bottom()),
+                    ],
+                    palette.subtle_stroke(),
+                );
             });
         });
+
+    // Crisp full-height 1.5px vertical ink separator along the true outer right edge of the rail.
+    let outer = panel_resp.response.rect;
+    let x = outer.right() - 0.75;
+    ui.ctx()
+        .layer_painter(panel_resp.response.layer_id)
+        .line_segment(
+            [Pos2::new(x, outer.top()), Pos2::new(x, outer.bottom())],
+            palette.ink_stroke(),
+        );
 }
 
 /// Renders the collapsible 276px stage inspector displaying only the active stage.
@@ -381,17 +393,13 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
         .fill(palette.surface)
         .inner_margin(Margin::symmetric(12, 10));
 
-    egui::Panel::left("lithosphere_inspector")
+    let panel_resp = egui::Panel::left("lithosphere_inspector")
         .exact_size(INSPECTOR_WIDTH)
         .resizable(false)
         .show_separator_line(false)
         .frame(inspector_frame)
         .show(ui, |ui| {
             let panel_rect = ui.max_rect();
-            ui.painter().line_segment(
-                [panel_rect.right_top(), panel_rect.right_bottom()],
-                palette.ink_stroke(),
-            );
 
             // Stage header bar + collapse button.
             ui.horizontal(|ui| {
@@ -446,6 +454,15 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
                     ActiveStage::StyleExport => style_export_panel::show(ui, app, palette),
                 });
         });
+
+    let outer = panel_resp.response.rect;
+    let x = outer.right() - 0.75;
+    ui.ctx()
+        .layer_painter(panel_resp.response.layer_id)
+        .line_segment(
+            [Pos2::new(x, outer.top()), Pos2::new(x, outer.bottom())],
+            palette.ink_stroke(),
+        );
 }
 
 /// Renders the responsive zero-overlap floating HUD pills anchored inside `viewport_rect`.
@@ -470,17 +487,18 @@ pub fn show_viewport_hud(
         .shadow(palette.hard_shadow())
         .inner_margin(Margin::symmetric(10, 7));
 
-    // Top-right non-blocking worker badge (visible only while background worker is busy).
+    // Top-right non-blocking worker badge (or transient save/export completion toast).
     if app.worker_busy {
         egui::Area::new(egui::Id::unique("hud_worker_status"))
             .order(egui::Order::Middle)
-            .fixed_pos(Pos2::new(viewport_rect.right() - 160.0, viewport_rect.top() + margin))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(Pos2::new(viewport_rect.right() - margin, viewport_rect.top() + margin))
             .show(ctx, |ui| {
                 hud_frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            egui::RichText::new("Rebuilding mesh...")
+                            egui::RichText::new(&app.worker_status_label)
                                 .monospace()
                                 .size(11.0)
                                 .color(palette.ink),
@@ -488,6 +506,34 @@ pub fn show_viewport_hud(
                     });
                 });
             });
+    } else if let Some((msg, is_error, when)) = &app.status_toast {
+        if when.elapsed().as_secs_f32() < 4.5 {
+            let accent = if *is_error {
+                Color32::from_rgb(0xC9, 0x3B, 0x2B)
+            } else {
+                palette.blue
+            };
+            egui::Area::new(egui::Id::unique("hud_status_toast"))
+                .order(egui::Order::Middle)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(Pos2::new(viewport_rect.right() - margin, viewport_rect.top() + margin))
+                .show(ctx, |ui| {
+                    hud_frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, accent);
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.ink),
+                            );
+                        });
+                    });
+                });
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -505,10 +551,32 @@ pub fn show_viewport_hud(
 
                     let (coord_text, elev_text, biome_text, polity_text) =
                         if let Some(hit) = app.cursor_telemetry {
+                            let rel_elev = hit.elevation_m - app.sea_level_offset_m;
+                            let biome_str = if hit.is_lake && rel_elev <= 0.0 {
+                                format!("Inland Sea · {:.0}m deep", hit.lake_depth_m)
+                            } else if hit.is_lake {
+                                format!("Lake · {:.0}m deep · {:.0}mm", hit.lake_depth_m, hit.rainfall_mm)
+                            } else if rel_elev > 0.0 {
+                                format!(
+                                    "{} ({}) · {:.0}mm",
+                                    hit.biome.code(),
+                                    hit.biome.name(),
+                                    hit.rainfall_mm
+                                )
+                            } else {
+                                let crust_tag = match hit.crust_type {
+                                    CrustType::Continental => "Shelf",
+                                    CrustType::Oceanic => "Ocean",
+                                };
+                                format!(
+                                    "{crust_tag} P{:02} · {:.0} Myr · #{}",
+                                    hit.plate_id, hit.crust_age_myr, hit.vertex_id
+                                )
+                            };
                             (
                                 format_lat_lon(hit.lat_deg, hit.lon_deg),
-                                format!("{:+.0} m", hit.elevation_m),
-                                format!("Cell #{} ({:.0} C)", hit.vertex_id, hit.temperature_c),
+                                format!("{:+.0} m  ({:.0} C)", rel_elev, hit.temperature_c),
+                                biome_str,
                                 "Uninhabited".to_string(),
                             )
                         } else {
@@ -712,20 +780,28 @@ pub fn show_viewport_hud(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
 
-                        let play_label = if app.tectonics_playing { "Pause" } else { "Play" };
-                        if ochre_action_button(ui, palette, play_label)
-                            .on_hover_text("Play/Pause tectonics simulation (physics wired in Phase 3)")
-                            .clicked()
-                        {
-                            app.tectonics_playing = !app.tectonics_playing;
-                        }
+                        let frozen = app.world.tectonics.frozen;
+                        ui.add_enabled_ui(!frozen, |ui| {
+                            let play_label = if app.tectonics_playing { "Pause" } else { "Play" };
+                            if ochre_action_button(ui, palette, play_label)
+                                .on_hover_text("Play / Pause force-driven plate drift on background thread")
+                                .clicked()
+                            {
+                                app.tectonics_playing = !app.tectonics_playing;
+                            }
 
-                        if ochre_action_button(ui, palette, "+5 Myr")
-                            .on_hover_text("Advance tectonics by +5 Myr (physics wired in Phase 3)")
-                            .clicked()
-                        {
-                            app.world.physical.age_myr += 5.0;
-                        }
+                            let step_label = if (app.dt_myr_setting - app.dt_myr_setting.round()).abs() < 0.05 {
+                                format!("+{:.0} Myr", app.dt_myr_setting)
+                            } else {
+                                format!("+{:.1} Myr", app.dt_myr_setting)
+                            };
+                            if ochre_action_button(ui, palette, &step_label)
+                                .on_hover_text("Advance force-driven plate tectonics by one time step")
+                                .clicked()
+                            {
+                                app.step_tectonics_once(app.dt_myr_setting);
+                            }
+                        });
 
                         hud_divider(ui, palette);
 
@@ -737,18 +813,29 @@ pub fn show_viewport_hud(
                                 .color(palette.ink),
                         );
 
-                        // Wilson-cycle status badge.
+                        // Live Wilson-cycle status badge: NNR Active / Suturing / Rifting / Frozen.
+                        let status = app.world.tectonics.status;
+                        let (badge_fill, badge_stroke, badge_text) = match status {
+                            WilsonStatus::NnrActive => (palette.input, palette.blue, palette.blue),
+                            WilsonStatus::Suturing | WilsonStatus::Rifting => {
+                                (palette.ochre, palette.ink, ThemePalette::ochre_ink())
+                            }
+                            WilsonStatus::Frozen => {
+                                (palette.input, palette.secondary_text, palette.secondary_text)
+                            }
+                        };
                         egui::Frame::NONE
-                            .fill(palette.input)
-                            .stroke(Stroke::new(1.0, palette.blue))
+                            .fill(badge_fill)
+                            .stroke(Stroke::new(1.2, badge_stroke))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(6, 2))
                             .show(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new("NNR Ready")
+                                    egui::RichText::new(status.label())
                                         .monospace()
                                         .size(10.5)
-                                        .color(palette.blue),
+                                        .strong()
+                                        .color(badge_text),
                                 );
                             });
                     });
@@ -766,17 +853,20 @@ fn telemetry_field(
 ) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.label(
-            egui::RichText::new(label)
-                .size(9.0)
-                .strong()
-                .color(palette.secondary_text),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .size(9.0)
+                    .strong()
+                    .color(palette.secondary_text),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
         );
         let mut rt = egui::RichText::new(value).size(11.5).color(palette.ink);
         if monospace {
             rt = rt.monospace();
         }
-        ui.label(rt);
+        ui.add(egui::Label::new(rt).wrap_mode(egui::TextWrapMode::Extend));
     });
 }
 

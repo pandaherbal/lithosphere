@@ -1,27 +1,23 @@
 // ============================================================================
-// Lithosphere — Phase 2 Globe <-> Flat Projection Shader (WGSL)
+// Lithosphere — Phase 4 Unified Planet Shader (WGSL)
 // ============================================================================
-// Renders the antimeridian-split, pole-safe Level-6 icosphere seamlessly across:
-//   1. 3D Globe (`morph_t = 0.0`)
-//   2. Smooth zoom-driven tangent-plane morph into Flat Web Mercator (`morph_t: 0 -> 1`)
-//   3. Locked Flat 2D Orthographic Projections:
-//        - 0: Web Mercator (EPSG:3857)
-//        - 1: Equirectangular (Plate Carree)
-//        - 2: Robinson (1974 5-degree table)
-//        - 3: Mollweide (Equal-Area Newton-Raphson)
-//
-// Because vertices along the antimeridian (±180°) and poles (±90°) are pre-split
-// on the CPU with unwrapped `lat_lon`, triangles never stretch across the map and
-// `fwidth()` graticules have zero seam discontinuities.
+// Supports 3D Globe, smooth zoom-driven Globe <-> Web Mercator morph (`morph_t`),
+// and all 4 locked Flat 2D projections (Web Mercator, Equirectangular, Robinson,
+// Mollweide) across all visual modes:
+//   - 0: Google Maps Style (rainfall/biome tinted land + lakes + subtle hillshade)
+//   - 1: Topographic Atlas (hypsometry + smooth bathymetry + lakes + hillshade)
+//   - 2: Earth-like Satellite (Köppen-Geiger biome albedo + polar ice + lakes + Fresnel)
+//   - 3: Scientific Data Overlays (selectable via `brush_viewport.y`):
+//          0 = Tectonic Plates, 1 = Elevation Heatmap, 2 = Rainfall (mm/yr),
+//          3 = Temperature (°C), 4 = Köppen-Geiger Climate, 5 = Wind & Ocean Currents
 // ============================================================================
 
 const PI: f32 = 3.14159265359;
 const HALF_PI: f32 = 1.57079632679;
 const QUARTER_PI: f32 = 0.78539816339;
-const MAX_MERCATOR_LAT: f32 = 1.4844222; // 85.05112878 deg -> y in [-PI, +PI]
-const ROBINSON_Y_SCALE: f32 = 1.5933781; // 1.3523 / 0.8487
+const MAX_MERCATOR_LAT: f32 = 1.4844222;
+const ROBINSON_Y_SCALE: f32 = 1.5933781;
 
-// Robinson 1974 lookup tables (every 5° from 0° to 90°), matching `lithosphere-core::projection`.
 const ROBINSON_PLEN: array<f32, 19> = array<f32, 19>(
     1.0000, 0.9986, 0.9954, 0.9900, 0.9822, 0.9730, 0.9600, 0.9427, 0.9216, 0.8962,
     0.8679, 0.8350, 0.7986, 0.7597, 0.7186, 0.6732, 0.6213, 0.5722, 0.5322,
@@ -32,46 +28,58 @@ const ROBINSON_PDFE: array<f32, 19> = array<f32, 19>(
     0.6176, 0.6769, 0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761, 1.0000,
 );
 
-// Uniform buffer matching `struct PlanetUniforms` in renderer.rs (192 bytes, 16-byte aligned).
+// Uniform buffer matching `struct PlanetUniforms` in renderer.rs (224 bytes, 16-byte aligned).
 struct PlanetUniforms {
     view_proj: mat4x4<f32>,
     camera_pos_zoom: vec4<f32>,
     hover_pos_active: vec4<f32>,
     // x = dark_mode, y = show_layout_guides, z = show_graticule, w = morph_t
     flags: vec4<f32>,
-    // xyz = camera center unit direction, w = local Mercator tangent scale cos(center_lat)
     morph_center_dir_scale: vec4<f32>,
-    // xyz = tangent East unit vector, w = Mercator center X
     morph_east_merc_x: vec4<f32>,
-    // xyz = tangent North unit vector, w = Mercator center Y
     morph_north_merc_y: vec4<f32>,
-    // x = flat_center_x, y = flat_center_y, z = flat_half_width, w = flat_half_height
     flat_camera: vec4<f32>,
     // x = locked_flat_mode (0/1), y = flat_projection_id (0..3), z = hover_flat_x, w = hover_flat_y
     proj_params: vec4<f32>,
+    // x = visual_mode_id (0=Google, 1=Topographic, 2=Satellite, 3=Scientific),
+    // y = sea_level_offset_m, z = show_plate_bounds, w = target_is_srgb (0/1)
+    visual_params: vec4<f32>,
+    // x = brush_radius_rad (>0 when painting), y = scientific_overlay_id (0..5),
+    // z = viewport_w_px, w = viewport_h_px
+    brush_viewport: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> u: PlanetUniforms;
 
-// Per-vertex input matching `PlanetVertex` in renderer.rs.
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) lat_lon: vec2<f32>,
     @location(2) elevation: f32,
+    @location(3) slope_en: vec2<f32>,
+    @location(4) plate_meta: vec2<f32>,
+    // x = rainfall_mm, y = temperature_c, z = biome_id (0..15), w = current_anomaly_c
+    @location(5) climate_meta: vec4<f32>,
+    // x = is_lake (0/1), y = is_locked (0/1), z = wind_zonal, w = wind_meridional
+    @location(6) hydro_meta: vec4<f32>,
 };
 
-// Interpolated vertex -> fragment payload.
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) sphere_pos: vec3<f32>,
     @location(1) lat_lon: vec2<f32>,
     @location(2) flat_xy: vec2<f32>,
     @location(3) elevation: f32,
+    @location(4) slope_en: vec2<f32>,
+    @location(5) plate_meta: vec2<f32>,
+    @location(6) climate_meta: vec4<f32>,
+    @location(7) hydro_meta: vec4<f32>,
+    // Shortest wrapped longitude offset from camera center (used in Auto morph to prevent ±180° rips).
+    @location(8) wrapped_dlon: f32,
 };
 
 // ----------------------------------------------------------------------------
-// Map Projection Functions (exact mirror of `lithosphere-core/src/projection.rs`)
+// Map Projection Functions
 // ----------------------------------------------------------------------------
 
 fn project_mercator(lat: f32, lon: f32) -> vec2<f32> {
@@ -89,25 +97,19 @@ fn project_robinson(lat: f32, lon: f32) -> vec2<f32> {
     let scaled = abs_lat_deg / 5.0;
     let idx = min(u32(floor(scaled)), 17u);
     let frac = clamp(scaled - f32(idx), 0.0, 1.0);
-
     let plen = mix(ROBINSON_PLEN[idx], ROBINSON_PLEN[idx + 1u], frac);
     let pdfe = mix(ROBINSON_PDFE[idx], ROBINSON_PDFE[idx + 1u], frac);
-
-    let x = plen * lon;
     let sign_lat = select(-1.0, 1.0, lat >= 0.0);
-    let y = sign_lat * ROBINSON_Y_SCALE * pdfe;
-    return vec2<f32>(x, y);
+    return vec2<f32>(plen * lon, sign_lat * ROBINSON_Y_SCALE * pdfe);
 }
 
 fn project_mollweide(lat: f32, lon: f32) -> vec2<f32> {
     let clamped_lat = clamp(lat, -HALF_PI, HALF_PI);
     var theta = clamped_lat;
-
     if (abs(clamped_lat) >= HALF_PI - 1e-5) {
         theta = select(-HALF_PI, HALF_PI, clamped_lat >= 0.0);
     } else {
         let rhs = PI * sin(clamped_lat);
-        // 7 Newton-Raphson iterations converge to f32 precision across all latitudes.
         for (var i = 0; i < 7; i = i + 1) {
             let two_t = 2.0 * theta;
             let f_val = two_t + sin(two_t) - rhs;
@@ -118,10 +120,7 @@ fn project_mollweide(lat: f32, lon: f32) -> vec2<f32> {
             theta = clamp(theta - f_val / df_val, -HALF_PI, HALF_PI);
         }
     }
-
-    let x = lon * cos(theta);
-    let y = HALF_PI * sin(theta);
-    return vec2<f32>(x, y);
+    return vec2<f32>(lon * cos(theta), HALF_PI * sin(theta));
 }
 
 fn project_flat(lat: f32, lon: f32, proj_id: u32) -> vec2<f32> {
@@ -143,30 +142,37 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.sphere_pos = in.position;
     out.lat_lon = in.lat_lon;
     out.elevation = in.elevation;
+    out.slope_en = in.slope_en;
+    out.plate_meta = in.plate_meta;
+    out.climate_meta = in.climate_meta;
+    out.hydro_meta = in.hydro_meta;
 
     let locked_flat = u.proj_params.x > 0.5;
     if (locked_flat) {
-        // Locked 2D Flat orthographic view supporting all 4 live projections.
         let proj_id = u32(u.proj_params.y + 0.5);
         let flat_xy = project_flat(in.lat_lon.x, in.lat_lon.y, proj_id);
         let ndc_x = (flat_xy.x - u.flat_camera.x) / u.flat_camera.z;
         let ndc_y = (flat_xy.y - u.flat_camera.y) / u.flat_camera.w;
         out.flat_xy = flat_xy;
+        out.wrapped_dlon = 0.0;
         out.clip_position = vec4<f32>(ndc_x, ndc_y, 0.5, 1.0);
         return out;
     }
 
-    // 3D Globe or smooth zoom-driven `Auto` Globe <-> Web Mercator morph.
     let morph_t = u.flags.w;
     let p_merc = project_mercator(in.lat_lon.x, in.lat_lon.y);
     out.flat_xy = p_merc;
 
+    // Wrap longitude delta into [-PI, +PI] so zooming near the ±180° antimeridian in Auto mode
+    // unfolds continuously across the Pacific with ZERO seam splitting or V-shaped rips!
+    let raw_dlon = p_merc.x - u.morph_east_merc_x.w;
+    let wrapped_dlon = raw_dlon - (2.0 * PI) * round(raw_dlon / (2.0 * PI));
+    out.wrapped_dlon = wrapped_dlon;
+
     var world_pos = in.position;
     if (morph_t > 0.0001) {
-        // Unfold smoothly onto the camera's local tangent plane at `center_dir`.
-        // At `(center_lat, center_lon)`, `dx = dy = 0`, so the focal point never jumps!
         let merc_scale = u.morph_center_dir_scale.w;
-        let dx = (p_merc.x - u.morph_east_merc_x.w) * merc_scale;
+        let dx = wrapped_dlon * merc_scale;
         let dy = (p_merc.y - u.morph_north_merc_y.w) * merc_scale;
         let p_tangent = u.morph_center_dir_scale.xyz
             + u.morph_east_merc_x.xyz * dx
@@ -179,8 +185,150 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 }
 
 // ----------------------------------------------------------------------------
-// Anti-Aliased Cartographic Grid Helpers
+// Color Space, Biomes & Scientific Color Ramps
 // ----------------------------------------------------------------------------
+
+fn srgb(r: f32, g: f32, b: f32) -> vec3<f32> {
+    return pow(vec3<f32>(r, g, b), vec3<f32>(2.2));
+}
+
+fn hsv_to_linear(h: f32, s: f32, v: f32) -> vec3<f32> {
+    let k = vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    let p = abs(fract(vec3<f32>(h) + k) * 6.0 - 3.0);
+    let rgb = v * mix(vec3<f32>(1.0), clamp(p - 1.0, vec3<f32>(0.0), vec3<f32>(1.0)), s);
+    return pow(rgb, vec3<f32>(2.2));
+}
+
+fn topo_bathymetry(elev_m: f32) -> vec3<f32> {
+    let trench   = srgb(0.11, 0.25, 0.46);
+    let abyssal  = srgb(0.22, 0.44, 0.67);
+    let bathyal  = srgb(0.35, 0.59, 0.79);
+    let slope    = srgb(0.52, 0.74, 0.87);
+    let shelf    = srgb(0.70, 0.86, 0.92);
+
+    var col = mix(trench, abyssal, smoothstep(-9000.0, -5400.0, elev_m));
+    col = mix(col, bathyal, smoothstep(-5400.0, -2900.0, elev_m));
+    col = mix(col, slope, smoothstep(-2900.0, -1000.0, elev_m));
+    col = mix(col, shelf, smoothstep(-1000.0, -40.0, elev_m));
+
+    let band = fract(elev_m / 1200.0);
+    let contour = 1.0 - smoothstep(0.0, max(fwidth(elev_m / 1200.0) * 1.4, 0.02), min(band, 1.0 - band));
+    col = mix(col, trench * 0.88, contour * 0.14);
+    return col;
+}
+
+// Layered freshwater/inland-sea lake depth bathymetry matching Topographic Atlas contour aesthetics.
+fn topo_lake_bathymetry(depth_m: f32) -> vec3<f32> {
+    let shallow = srgb(0.68, 0.86, 0.93);
+    let mid     = srgb(0.42, 0.69, 0.86);
+    let deep    = srgb(0.23, 0.48, 0.72);
+    let abyss   = srgb(0.14, 0.32, 0.56);
+
+    var col = mix(shallow, mid, smoothstep(20.0, 220.0, depth_m));
+    col = mix(col, deep, smoothstep(200.0, 900.0, depth_m));
+    col = mix(col, abyss, smoothstep(850.0, 3200.0, depth_m));
+
+    // Crisp concentric lake depth contours every 200 m (mirrors ocean bathymetry rings).
+    let band = fract(depth_m / 200.0);
+    let contour = 1.0 - smoothstep(0.0, max(fwidth(depth_m / 200.0) * 1.4, 0.02), min(band, 1.0 - band));
+    col = mix(col, abyss * 0.85, contour * 0.16);
+    return col;
+}
+
+fn topo_hypsometry(elev_m: f32) -> vec3<f32> {
+    let coast    = srgb(0.56, 0.73, 0.52);
+    let plains   = srgb(0.75, 0.83, 0.58);
+    let upland   = srgb(0.89, 0.82, 0.60);
+    let highland = srgb(0.82, 0.62, 0.42);
+    let alpine   = srgb(0.62, 0.44, 0.34);
+    let snow     = srgb(0.95, 0.96, 0.98);
+
+    var col = mix(coast, plains, smoothstep(0.0, 400.0, elev_m));
+    col = mix(col, upland, smoothstep(350.0, 1200.0, elev_m));
+    col = mix(col, highland, smoothstep(1150.0, 2600.0, elev_m));
+    col = mix(col, alpine, smoothstep(2500.0, 4400.0, elev_m));
+    col = mix(col, snow, smoothstep(4300.0, 6200.0, elev_m));
+    return col;
+}
+
+// Natural daylight satellite albedo for each of the 15 Köppen-Geiger climate zones.
+fn satellite_biome_albedo(biome_id: u32) -> vec3<f32> {
+    switch biome_id {
+        case 1u:  { return srgb(0.14, 0.36, 0.14); } // Af  Tropical Rainforest
+        case 2u:  { return srgb(0.20, 0.42, 0.18); } // Am  Tropical Monsoon
+        case 3u:  { return srgb(0.45, 0.54, 0.26); } // Aw  Tropical Savanna
+        case 4u:  { return srgb(0.79, 0.69, 0.50); } // BWh Hot Desert
+        case 5u:  { return srgb(0.68, 0.63, 0.51); } // BWk Cold Desert
+        case 6u:  { return srgb(0.66, 0.59, 0.39); } // BSh Hot Steppe
+        case 7u:  { return srgb(0.58, 0.56, 0.40); } // BSk Cold Steppe
+        case 8u:  { return srgb(0.48, 0.54, 0.31); } // Csa Mediterranean
+        case 9u:  { return srgb(0.26, 0.46, 0.22); } // Cfa Humid Subtropical
+        case 10u: { return srgb(0.28, 0.47, 0.25); } // Cfb Oceanic Temperate
+        case 11u: { return srgb(0.32, 0.48, 0.25); } // Dfa Humid Continental
+        case 12u: { return srgb(0.27, 0.43, 0.24); } // Dfb Warm Continental
+        case 13u: { return srgb(0.22, 0.35, 0.23); } // Dfc Subarctic Taiga
+        case 14u: { return srgb(0.50, 0.52, 0.42); } // ET  Tundra
+        case 15u: { return srgb(0.93, 0.96, 0.99); } // EF  Ice Cap
+        default:  { return srgb(0.26, 0.45, 0.24); }
+    }
+}
+
+// Canonical textbook Köppen-Geiger climate classification map colors.
+fn koppen_map_color(biome_id: u32) -> vec3<f32> {
+    switch biome_id {
+        case 1u:  { return srgb(0.00, 0.00, 0.85); } // Af
+        case 2u:  { return srgb(0.00, 0.47, 1.00); } // Am
+        case 3u:  { return srgb(0.27, 0.67, 0.98); } // Aw
+        case 4u:  { return srgb(0.96, 0.14, 0.08); } // BWh
+        case 5u:  { return srgb(0.98, 0.58, 0.56); } // BWk
+        case 6u:  { return srgb(0.94, 0.64, 0.10); } // BSh
+        case 7u:  { return srgb(0.97, 0.85, 0.42); } // BSk
+        case 8u:  { return srgb(0.95, 0.95, 0.15); } // Csa
+        case 9u:  { return srgb(0.75, 0.96, 0.32); } // Cfa
+        case 10u: { return srgb(0.42, 0.95, 0.32); } // Cfb
+        case 11u: { return srgb(0.08, 0.92, 0.92); } // Dfa
+        case 12u: { return srgb(0.22, 0.72, 0.92); } // Dfb
+        case 13u: { return srgb(0.06, 0.49, 0.49); } // Dfc
+        case 14u: { return srgb(0.68, 0.68, 0.68); } // ET
+        case 15u: { return srgb(0.92, 0.95, 0.99); } // EF
+        default:  { return srgb(0.84, 0.89, 0.93); } // Ocean neutral
+    }
+}
+
+fn rainfall_heatmap(rain_mm: f32) -> vec3<f32> {
+    let dry    = srgb(0.86, 0.75, 0.49); //   50 mm
+    let semi   = srgb(0.72, 0.84, 0.52); //  400 mm
+    let mod_r  = srgb(0.32, 0.72, 0.58); // 1000 mm
+    let wet    = srgb(0.14, 0.48, 0.72); // 1800 mm
+    let deluge = srgb(0.10, 0.21, 0.58); // 3000+ mm
+    var c = mix(dry, semi, smoothstep(80.0, 450.0, rain_mm));
+    c = mix(c, mod_r, smoothstep(420.0, 1100.0, rain_mm));
+    c = mix(c, wet, smoothstep(1050.0, 1950.0, rain_mm));
+    c = mix(c, deluge, smoothstep(1900.0, 3200.0, rain_mm));
+    return c;
+}
+
+fn temperature_heatmap(temp_c: f32) -> vec3<f32> {
+    let polar = srgb(0.22, 0.25, 0.66); // -30 C
+    let cold  = srgb(0.24, 0.64, 0.88); //  -5 C
+    let mild  = srgb(0.58, 0.84, 0.52); //  10 C
+    let warm  = srgb(0.96, 0.80, 0.28); //  22 C
+    let hot   = srgb(0.84, 0.20, 0.14); //  34 C
+    var c = mix(polar, cold, smoothstep(-30.0, -5.0, temp_c));
+    c = mix(c, mild, smoothstep(-5.0, 11.0, temp_c));
+    c = mix(c, warm, smoothstep(11.0, 22.0, temp_c));
+    c = mix(c, hot, smoothstep(22.0, 33.0, temp_c));
+    return c;
+}
+
+fn compute_hillshade(slope_en: vec2<f32>, strength: f32) -> f32 {
+    let s = clamp(slope_en * (strength / 42000.0), vec2<f32>(-1.35), vec2<f32>(1.35));
+    let relief_n = normalize(vec3<f32>(-s.x, -s.y, 1.0));
+    let l1 = normalize(vec3<f32>(-0.62, 0.62, 0.48));
+    let l2 = normalize(vec3<f32>(-0.30, 0.78, 0.55));
+    let shade = 0.65 * clamp(dot(relief_n, l1), 0.0, 1.0) + 0.35 * clamp(dot(relief_n, l2), 0.0, 1.0);
+    return mix(0.68, 1.20, shade);
+}
 
 fn grid_line_mask(coord_deg: f32, step_deg: f32, width_px: f32) -> f32 {
     let scaled = coord_deg / step_deg;
@@ -213,122 +361,312 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let locked_flat = u.proj_params.x > 0.5;
     let proj_id = u32(u.proj_params.y + 0.5);
 
-    // Pre-unwrapped per-triangle lat/lon in degrees (zero atan2 seam discontinuity at ±180°!).
+    // Discard any antipodal wrap-around stretched triangle from the far side of the Earth
+    // during Auto morph (`wrapped_dlon` jumps ±2*PI strictly 180° opposite the camera).
+    if (!locked_flat && morph_t > 0.001) {
+        let actual_dlon = atan2(n.x, n.z) - u.morph_east_merc_x.w;
+        let wrap_err = abs(sin(0.5 * (in.wrapped_dlon - actual_dlon)));
+        if (wrap_err > 0.25) {
+            discard;
+        }
+    }
+
+    let visual_mode = u32(u.visual_params.x + 0.5);
+    let elev = in.elevation - u.visual_params.y;
+    let show_plate_bounds = u.visual_params.z > 0.5;
+    let sci_overlay = u32(u.brush_viewport.y + 0.5);
+
     let lat_deg = in.lat_lon.x * (180.0 / PI);
     let lon_deg = in.lat_lon.y * (180.0 / PI);
+    let rain_mm = in.climate_meta.x;
+    let temp_c = in.climate_meta.y;
+    let biome_id = u32(clamp(in.climate_meta.z + 0.5, 0.0, 15.0));
+    let current_c = in.climate_meta.w;
+    let lake_sdf = in.hydro_meta.x;
+    let lake_fw = max(fwidth(lake_sdf), 1.0);
+    // Highland lakes use a continuous signed waterline field (`water_surface - terrain_elev`),
+    // contouring strictly at `0.0` just like ocean/inland-sea coastlines for smooth natural shores!
+    let lake_depth = max(lake_sdf, 0.0);
+    let lake_mask = smoothstep(0.0, lake_fw * 0.95, lake_sdf);
+    let lake_shore = select(
+        0.0,
+        (1.0 - smoothstep(lake_fw * 0.35, lake_fw * 1.75, lake_sdf))
+            * smoothstep(0.0, lake_fw * 0.45, lake_sdf),
+        lake_sdf > 0.0,
+    );
+    let lock_mask = smoothstep(0.38, 0.65, in.hydro_meta.y);
 
-    // 1. Theme-Matched Cartographic Base Palette (Linear RGB).
-    let paper_ocean_eq = vec3<f32>(0.53, 0.72, 0.80);
-    let paper_ocean_pole = vec3<f32>(0.42, 0.61, 0.72);
-    let paper_ink = vec3<f32>(0.028, 0.032, 0.036);
-    let paper_accent = vec3<f32>(0.045, 0.23, 0.56);
-    let paper_ochre = vec3<f32>(0.88, 0.54, 0.08);
-
-    let dark_ocean_eq = vec3<f32>(0.025, 0.055, 0.11);
-    let dark_ocean_pole = vec3<f32>(0.015, 0.032, 0.07);
-    let dark_ink = vec3<f32>(0.78, 0.84, 0.92);
-    let dark_accent = vec3<f32>(0.09, 0.34, 0.72);
-    let dark_ochre = vec3<f32>(0.88, 0.54, 0.08);
-
-    let lat_factor = smoothstep(0.0, 90.0, abs(lat_deg));
-    let base_paper = mix(paper_ocean_eq, paper_ocean_pole, lat_factor * 0.85);
-    let base_dark = mix(dark_ocean_eq, dark_ocean_pole, lat_factor * 0.85);
-    var color = mix(base_paper, base_dark, dark_mode);
-
+    let paper_ink = srgb(0.094, 0.102, 0.110);
+    let dark_ink  = srgb(0.910, 0.929, 0.961);
+    let accent_color = mix(srgb(0.227, 0.525, 0.784), srgb(0.294, 0.612, 0.886), dark_mode);
+    let ochre_color  = srgb(0.949, 0.757, 0.306);
     let ink_color = mix(paper_ink, dark_ink, dark_mode);
-    let accent_color = mix(paper_accent, dark_accent, dark_mode);
-    let ochre_color = mix(paper_ochre, dark_ochre, dark_mode);
 
-    // 2. Soft 3D Studio Lighting (fades smoothly to flat drafting illumination as morph_t -> 1.0).
+    // Evaluate coastline mask & stroke strictly on the `elev > 0 m` side: a submerged continental
+    // shelf (`-4 m .. -40 m`) bordering deep ocean (`-3800 m`) has huge `fwidth(elev)`, which
+    // previously caused `abs(elev) < fwidth * 1.45` to draw false ghost outlines out in the ocean!
+    let coast_fw = max(fwidth(elev), 1.0);
+    let land_mask = smoothstep(0.0, coast_fw * 0.95, elev);
+    let coast_stroke = select(
+        0.0,
+        (1.0 - smoothstep(coast_fw * 0.35, coast_fw * 1.75, elev)) * smoothstep(0.0, coast_fw * 0.45, elev),
+        elev > 0.0,
+    );
+
+    // ------------------------------------------------------------------------
+    // 1. Visual Mode Surface Albedo & Relief Hillshade
+    // ------------------------------------------------------------------------
+    var color = vec3<f32>(0.0);
+
+    if (visual_mode == 0u) {
+        // Mode 0: Google Maps Style (Phase 5 Default — crisp #aad3df ocean with subtle shelf sheen,
+        // #f5f3ef cream land, rainfall/biome #d8ead2 soft green vegetation, alpine tint & crisp coast)
+        let gm_ocean  = srgb(0.667, 0.827, 0.875); // #aad3df
+        let gm_shelf  = srgb(0.715, 0.858, 0.898);
+        let gm_land   = srgb(0.961, 0.953, 0.937); // #f5f3ef
+        let gm_veg    = srgb(0.847, 0.918, 0.824); // #d8ead2
+        let gm_alpine = srgb(0.905, 0.890, 0.858);
+        let gm_ice    = srgb(0.965, 0.978, 0.992);
+
+        let ocean_col = mix(gm_ocean, gm_shelf, smoothstep(-1400.0, -40.0, elev) * 0.55);
+        let veg_blend = smoothstep(300.0, 1450.0, rain_mm) * (1.0 - smoothstep(2400.0, 4200.0, elev));
+        var land_col = mix(gm_land, gm_veg, veg_blend * 0.86);
+        land_col = mix(land_col, gm_alpine, smoothstep(2200.0, 4600.0, elev) * 0.65);
+        if (biome_id == 15u) {
+            land_col = mix(land_col, gm_ice, 0.85);
+        }
+        let land_hill = compute_hillshade(in.slope_en, 0.65);
+        color = mix(ocean_col, land_col * land_hill, land_mask);
+        color = mix(color, gm_ocean, lake_mask * land_mask);
+        let shore_line = max(coast_stroke, lake_shore * land_mask);
+        color = mix(color, srgb(0.45, 0.62, 0.70), shore_line * 0.78);
+    } else if (visual_mode == 1u) {
+        // Mode 1: Topographic Atlas (with bathymetric depth shading & crisp shorelines on lakes!)
+        let sea_col = topo_bathymetry(elev);
+        let land_col = topo_hypsometry(elev);
+        let lake_col = topo_lake_bathymetry(lake_depth);
+
+        let sea_hill = compute_hillshade(in.slope_en, 0.85);
+        let land_hill = compute_hillshade(in.slope_en, 1.85);
+
+        color = mix(sea_col * sea_hill, land_col * land_hill, land_mask);
+        color = mix(color, lake_col * mix(1.0, sea_hill, 0.45), lake_mask * land_mask);
+        let shore_line = max(coast_stroke, lake_shore * land_mask);
+        color = mix(color, paper_ink, shore_line * 0.78);
+    } else if (visual_mode == 2u) {
+        // Mode 2: Earth-like Satellite (driven by real Köppen biomes, rainfall, lakes & polar ice)
+        let sat_deep  = srgb(0.08, 0.21, 0.42);
+        let sat_mid_o = srgb(0.12, 0.31, 0.54);
+        let sat_shelf = srgb(0.20, 0.49, 0.67);
+        var sat_ocean = mix(sat_deep, sat_mid_o, smoothstep(-6500.0, -2400.0, elev));
+        sat_ocean = mix(sat_ocean, sat_shelf, smoothstep(-2200.0, -40.0, elev));
+
+        let biome_col = satellite_biome_albedo(biome_id);
+        let rock_col = srgb(0.54, 0.48, 0.41);
+        let snow_col = srgb(0.93, 0.96, 0.99);
+
+        var sat_land = mix(biome_col, rock_col, smoothstep(2200.0, 3800.0, elev));
+        sat_land = mix(sat_land, snow_col, smoothstep(3900.0, 5600.0, elev));
+
+        // Smooth snowline for freezing temperatures & polar ice caps.
+        let cold_snow = smoothstep(-2.0, -10.0, temp_c);
+        sat_land = mix(sat_land, snow_col, cold_snow * 0.82);
+
+        let hill = compute_hillshade(in.slope_en, 1.30);
+        color = mix(sat_ocean, sat_land * hill, land_mask);
+        let sat_lake = mix(srgb(0.20, 0.48, 0.66), srgb(0.09, 0.25, 0.46), smoothstep(40.0, 1200.0, lake_depth));
+        color = mix(color, sat_lake, lake_mask * land_mask);
+
+        let cam_dir = normalize(u.camera_pos_zoom.xyz);
+        let half_v = normalize(cam_dir + view_dir);
+        let spec = pow(clamp(dot(n, half_v), 0.0, 1.0), 32.0) * (1.0 - land_mask) * (1.0 - morph_t);
+        color += vec3<f32>(0.18, 0.24, 0.30) * spec;
+    } else {
+        // Mode 3: Scientific Data Overlays (6 selectable layers)
+        let hill = compute_hillshade(in.slope_en, 1.05);
+        if (sci_overlay == 0u) {
+            // 0: Tectonic Plates
+            let plate_col = hsv_to_linear(in.plate_meta.x, mix(0.45, 0.62, land_mask), mix(0.56, 0.84, land_mask));
+            color = plate_col * hill;
+            color = mix(color, paper_ink, coast_stroke * 0.55);
+            color = mix(color, paper_ink, smoothstep(0.35, 0.85, in.plate_meta.y) * 0.82);
+        } else if (sci_overlay == 1u) {
+            // 1: Elevation Heatmap (-9000 m .. +7000 m)
+            let norm_e = clamp((elev + 8000.0) / 14500.0, 0.0, 1.0);
+            let e_col = hsv_to_linear(mix(0.68, 0.02, norm_e), 0.72, 0.86);
+            color = e_col * hill;
+            color = mix(color, paper_ink, coast_stroke * 0.85);
+        } else if (sci_overlay == 2u) {
+            // 2: Annual Rainfall (mm/yr)
+            let r_col = rainfall_heatmap(rain_mm);
+            let sea_muted = srgb(0.80, 0.86, 0.90);
+            color = mix(sea_muted, r_col * hill, land_mask);
+            color = mix(color, paper_ink, coast_stroke * 0.72);
+        } else if (sci_overlay == 3u) {
+            // 3: Mean Annual Temperature (°C)
+            let t_col = temperature_heatmap(temp_c);
+            color = mix(t_col * 0.82, t_col * hill, land_mask);
+            color = mix(color, paper_ink, coast_stroke * 0.72);
+        } else if (sci_overlay == 4u) {
+            // 4: Köppen-Geiger Climate Zones
+            let k_col = koppen_map_color(biome_id);
+            let sea_col = srgb(0.83, 0.89, 0.93);
+            color = mix(sea_col, k_col * mix(0.88, 1.05, hill - 0.68), land_mask);
+            color = mix(color, paper_ink, coast_stroke * 0.78);
+        } else {
+            // 5: 6-Band Prevailing Winds & Warm/Cold Ocean Gyres
+            let w_zonal = in.hydro_meta.z;
+            let w_merid = in.hydro_meta.w;
+            let w_speed = clamp(length(vec2<f32>(w_zonal, w_merid)), 0.0, 1.2);
+
+            // Ocean shows warm (coral-orange) vs cold (deep cyan-blue) gyre anomalies.
+            let warm_cur = srgb(0.92, 0.36, 0.20);
+            let neut_cur = srgb(0.24, 0.48, 0.68);
+            let cold_cur = srgb(0.10, 0.25, 0.65);
+            var ocean_cur = neut_cur;
+            if (current_c >= 0.0) {
+                ocean_cur = mix(neut_cur, warm_cur, clamp(current_c / 4.0, 0.0, 1.0));
+            } else {
+                ocean_cur = mix(neut_cur, cold_cur, clamp(-current_c / 4.0, 0.0, 1.0));
+            }
+
+            // Land shows Easterly (teal-blue) vs Westerly (ochre-gold) wind jet intensity.
+            let east_jet = srgb(0.20, 0.62, 0.70);
+            let west_jet = srgb(0.88, 0.68, 0.24);
+            let land_wind = mix(east_jet, west_jet, smoothstep(-0.25, 0.25, w_zonal)) * (0.65 + 0.45 * w_speed);
+
+            // Animated-style streamline bands aligned with wind vector phase.
+            let phase = (lon_deg * w_merid - lat_deg * w_zonal) * 0.45;
+            let stripe = smoothstep(0.72, 0.96, abs(sin(phase))) * w_speed * 0.28;
+
+            color = mix(ocean_cur, land_wind * hill, land_mask);
+            color = mix(color, srgb(0.98, 0.98, 0.98), stripe);
+            color = mix(color, paper_ink, coast_stroke * 0.75);
+        }
+    }
+
+    // Optional plate boundary overlay in any non-Plates mode.
+    if (show_plate_bounds && !(visual_mode == 3u && sci_overlay == 0u)) {
+        let bound = smoothstep(0.40, 0.88, in.plate_meta.y);
+        color = mix(color, ochre_color, bound * 0.72);
+    }
+
+    // Visual highlight for erosion-locked cells while a paint brush tool is active.
+    let brush_r_rad = u.brush_viewport.x;
+    if (brush_r_rad > 0.001 && lock_mask > 0.05) {
+        let hatch = step(0.5, fract((lat_deg + lon_deg) * 1.4));
+        color = mix(color, ochre_color, lock_mask * (0.20 + 0.22 * hatch));
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Soft 3D Studio Globe Shading & Satellite Fresnel Limb
+    // ------------------------------------------------------------------------
     let cam_dir = normalize(u.camera_pos_zoom.xyz);
     let cam_right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), cam_dir));
     let cam_up = cross(cam_dir, cam_right);
-    let light_dir = normalize(cam_dir * 0.72 - cam_right * 0.45 + cam_up * 0.52);
+    let light_dir = normalize(cam_dir * 0.74 - cam_right * 0.42 + cam_up * 0.52);
 
     let diff = clamp(dot(n, light_dir), 0.0, 1.0);
-    let hemi = 0.5 + 0.5 * n.y;
-    let globe_shading = 0.62 + 0.34 * diff + 0.06 * hemi;
-    let flat_shading = 0.94 + 0.04 * (1.0 - lat_factor);
-    color *= mix(globe_shading, flat_shading, morph_t);
+    let globe_light = 0.74 + 0.30 * diff;
+    color *= mix(globe_light, 1.0, morph_t);
 
-    // 3. Anti-Aliased Cartographic Graticule (clean across all projections & antimeridian!).
+    if (visual_mode == 2u) {
+        let fresnel = pow(1.0 - ndotv, 3.2) * (1.0 - morph_t);
+        color = mix(color, srgb(0.48, 0.76, 1.0), fresnel * 0.65);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Anti-Aliased Cartographic Graticule
+    // ------------------------------------------------------------------------
     if (show_graticule > 0.5) {
-        // On 3D Globe & Mollweide, fade meridians smoothly near the poles so lines don't clump.
         let fade_poles = select(1.0, smoothstep(87.5, 74.0, abs(lat_deg)), !locked_flat || proj_id == 3u);
-        let minor_lat = grid_line_mask(lat_deg, 15.0, 0.9);
-        let minor_lon = grid_line_mask(lon_deg, 15.0, 0.9) * fade_poles;
+        let minor_lat = grid_line_mask(lat_deg, 15.0, 0.85);
+        let minor_lon = grid_line_mask(lon_deg, 15.0, 0.85) * fade_poles;
         let minor_grid = max(minor_lat, minor_lon);
 
-        let major_lat = grid_line_mask(lat_deg, 30.0, 1.25);
-        let major_lon = grid_line_mask(lon_deg, 30.0, 1.25) * fade_poles;
+        let major_lat = grid_line_mask(lat_deg, 30.0, 1.15);
+        let major_lon = grid_line_mask(lon_deg, 30.0, 1.15) * fade_poles;
         let major_grid = max(major_lat, major_lon);
 
-        let equator = single_line_mask(lat_deg, 1.75);
-        let prime_meridian = single_line_mask(lon_deg, 1.65) * fade_poles;
-        let antimeridian = single_line_mask(180.0 - abs(lon_deg), 1.35) * fade_poles;
+        let equator = single_line_mask(lat_deg, 1.55);
+        let prime_meridian = single_line_mask(lon_deg, 1.45) * fade_poles;
 
-        let minor_alpha = mix(0.14, 0.16, dark_mode);
-        let major_alpha = mix(0.24, 0.28, dark_mode);
-        let axis_alpha = mix(0.48, 0.55, dark_mode);
-
-        color = mix(color, ink_color, minor_grid * minor_alpha);
-        color = mix(color, ink_color, major_grid * major_alpha);
-        color = mix(color, accent_color, max(equator, prime_meridian) * axis_alpha);
-        color = mix(color, ochre_color, antimeridian * 0.35 * (1.0 - morph_t));
+        let graticule_ink = select(paper_ink, dark_ink, visual_mode == 2u || dark_mode > 0.5);
+        color = mix(color, graticule_ink, minor_grid * 0.11);
+        color = mix(color, graticule_ink, major_grid * 0.20);
+        color = mix(color, accent_color, max(equator, prime_meridian) * 0.36);
     }
 
-    // 4. Optional Layout Guides (Fine 5° Drafting Subdivision + Polar Exclusion Ring ±72°).
+    // ------------------------------------------------------------------------
+    // 4. Optional Layout Guides (5° Drafting Grid & ±72° Polar Exclusion Ring)
+    // ------------------------------------------------------------------------
     if (show_guides > 0.5) {
         let pole_fade_fine = select(1.0, smoothstep(82.0, 62.0, abs(lat_deg)), !locked_flat || proj_id == 3u);
-        let fine_lat = grid_line_mask(lat_deg, 5.0, 0.75);
-        let fine_lon = grid_line_mask(lon_deg, 5.0, 0.75) * pole_fade_fine;
+        let fine_lat = grid_line_mask(lat_deg, 5.0, 0.70);
+        let fine_lon = grid_line_mask(lon_deg, 5.0, 0.70) * pole_fade_fine;
         let fine_grid = max(fine_lat, fine_lon);
-        color = mix(color, accent_color, fine_grid * 0.22);
+        color = mix(color, accent_color, fine_grid * 0.20);
 
         let polar_ring = single_line_mask(abs(lat_deg) - 72.0, 1.8);
-        color = mix(color, ochre_color, polar_ring * 0.75);
+        color = mix(color, ochre_color, polar_ring * 0.80);
     }
 
-    // 5. Cursor Surface Reticle (uniform circular ring in both 3D Globe and Flat 2D).
+    // ------------------------------------------------------------------------
+    // 5. Cursor Reticle & Live Spherical Brush Radius Footprint
+    // ------------------------------------------------------------------------
     if (u.hover_pos_active.w > 0.5) {
-        var ring = 0.0;
-        var dot_center = 0.0;
+        let hover_dir = normalize(u.hover_pos_active.xyz);
+        let ang = acos(clamp(dot(n, hover_dir), -1.0, 1.0));
 
-        if (locked_flat) {
+        if (brush_r_rad > 0.001) {
+            // Paint brush active: render exact spherical brush radius outline + subtle fill.
+            let fw = max(fwidth(ang), 1e-4);
+            let brush_ring = 1.0 - smoothstep(fw * 0.7, fw * 2.2, abs(ang - brush_r_rad));
+            let brush_fill = 1.0 - smoothstep(brush_r_rad - fw, brush_r_rad + fw, ang);
+            let center_dot = 1.0 - smoothstep(fw * 1.5, fw * 3.0, ang);
+            color = mix(color, ochre_color, brush_fill * 0.14);
+            color = mix(color, paper_ink, brush_ring * 0.92);
+            color = mix(color, ochre_color, center_dot * 0.95);
+        } else if (locked_flat) {
             let d = length(in.flat_xy - u.proj_params.zw);
             let ring_r = 0.022 * u.flat_camera.w;
             let fw = max(fwidth(d), 1e-5);
-            ring = 1.0 - smoothstep(fw * 0.6, fw * 1.9, abs(d - ring_r));
-            dot_center = 1.0 - smoothstep(ring_r * 0.22, ring_r * 0.22 + fw, d);
+            let ring = 1.0 - smoothstep(fw * 0.6, fw * 1.9, abs(d - ring_r));
+            let dot_center = 1.0 - smoothstep(ring_r * 0.22, ring_r * 0.22 + fw, d);
+            color = mix(color, paper_ink, ring * 0.90);
+            color = mix(color, ochre_color, dot_center * 0.98);
         } else {
-            let hover_dir = normalize(u.hover_pos_active.xyz);
-            let ang = acos(clamp(dot(n, hover_dir), -1.0, 1.0));
             let cam_alt = max(length(u.camera_pos_zoom.xyz) - 1.0, 0.04);
             let ring_r = 0.009 * cam_alt;
             let fw = max(fwidth(ang), 1e-5);
-            ring = 1.0 - smoothstep(fw * 0.6, fw * 1.9, abs(ang - ring_r));
-            dot_center = 1.0 - smoothstep(ring_r * 0.22, ring_r * 0.22 + fw, ang);
+            let ring = 1.0 - smoothstep(fw * 0.6, fw * 1.9, abs(ang - ring_r));
+            let dot_center = 1.0 - smoothstep(ring_r * 0.22, ring_r * 0.22 + fw, ang);
+            color = mix(color, paper_ink, ring * 0.90);
+            color = mix(color, ochre_color, dot_center * 0.98);
         }
-
-        color = mix(color, ink_color, ring * 0.85);
-        color = mix(color, ochre_color, dot_center * 0.95);
     }
 
-    // 6. Cartographic Ink Outline:
-    //    - In 3D Globe: crisp silhouette limb contour (fades out as morph_t -> 1.0).
-    //    - In Flat 2D: crisp outer map frame along ±180° and top/bottom latitude borders.
-    let rim = 1.0 - smoothstep(0.08, 0.17, ndotv);
+    // ------------------------------------------------------------------------
+    // 6. Cartographic Ink Rim (3D Globe) & Outer Map Frame (Flat 2D)
+    // ------------------------------------------------------------------------
+    let rim = 1.0 - smoothstep(0.08, 0.16, ndotv);
     let rim_alpha = mix(0.88, 0.78, dark_mode) * (1.0 - morph_t);
     color = mix(color, ink_color, rim * rim_alpha);
 
     if (morph_t > 0.35) {
         let is_mercator = !locked_flat || proj_id == 0u;
         let max_lat_deg = select(90.0, MAX_MERCATOR_LAT * (180.0 / PI), is_mercator);
-        let edge_lon = single_line_mask(180.0 - abs(lon_deg), 2.4);
+        // Only draw the vertical ±180° outer border in locked Flat mode (Auto wraps seamlessly!).
+        let edge_lon = select(0.0, single_line_mask(180.0 - abs(lon_deg), 2.4), locked_flat);
         let edge_lat = single_line_mask(max_lat_deg - abs(lat_deg), 2.4);
         let frame_mask = max(edge_lon, edge_lat);
         let frame_alpha = smoothstep(0.35, 0.95, morph_t) * mix(0.88, 0.82, dark_mode);
         color = mix(color, ink_color, frame_mask * frame_alpha);
+    }
+
+    // Convert linear RGB -> sRGB when rendering into a non-sRGB swapchain (e.g. Bgra8Unorm).
+    if (u.visual_params.w < 0.5) {
+        color = pow(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
     }
 
     return vec4<f32>(color, 1.0);

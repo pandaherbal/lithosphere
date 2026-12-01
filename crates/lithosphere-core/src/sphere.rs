@@ -61,6 +61,48 @@ impl Icosphere {
         }
     }
 
+    /// Subdivides an existing `(positions, triangles)` spherical mesh by one level,
+    /// returning `(next_positions, next_neighbors, next_triangles, edge_parents)` where
+    /// `edge_parents[idx]` gives the `(parent_a, parent_b)` vertex indices for every newly
+    /// created midpoint vertex `idx >= old_len` (allowing exact attribute interpolation).
+    pub fn subdivide_once(
+        positions: &[Vec3],
+        triangles: &[[u32; 3]],
+    ) -> (Vec<Vec3>, Vec<[u32; 6]>, Vec<[u32; 3]>, Vec<(u32, u32)>) {
+        let mut next_positions = positions.to_vec();
+        let mut midpoint_cache: HashMap<(u32, u32), u32> =
+            HashMap::with_capacity(triangles.len() * 3 / 2);
+        let mut next_triangles = Vec::with_capacity(triangles.len() * 4);
+        let mut edge_parents: Vec<(u32, u32)> = Vec::with_capacity(triangles.len() * 3 / 2);
+
+        let mut get_mid = |a: u32, b: u32| -> u32 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&idx) = midpoint_cache.get(&key) {
+                return idx;
+            }
+            let mid = (next_positions[a as usize] + next_positions[b as usize]).normalize();
+            let idx = next_positions.len() as u32;
+            next_positions.push(mid);
+            midpoint_cache.insert(key, idx);
+            edge_parents.push((a, b));
+            idx
+        };
+
+        for &[a, b, c] in triangles {
+            let ab = get_mid(a, b);
+            let bc = get_mid(b, c);
+            let ca = get_mid(c, a);
+
+            next_triangles.push([a, ab, ca]);
+            next_triangles.push([b, bc, ab]);
+            next_triangles.push([c, ca, bc]);
+            next_triangles.push([ab, bc, ca]);
+        }
+
+        let next_neighbors = build_ordered_neighbors(&next_positions, &next_triangles);
+        (next_positions, next_neighbors, next_triangles, edge_parents)
+    }
+
     /// Returns the expected vertex count `10 * 4^level + 2` for a given subdivision level.
     #[inline]
     pub const fn expected_vertex_count(level: u8) -> usize {

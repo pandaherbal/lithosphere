@@ -5,7 +5,9 @@ use crate::app::ViewMode;
 use crate::camera::GlobeCamera;
 use eframe::egui;
 use glam::{Vec2, Vec3, Vec4};
-use lithosphere_core::{FlatProjection, World, lat_lon_to_vec3, vec3_to_lat_lon_deg};
+use lithosphere_core::{
+    CrustType, FlatProjection, KoppenBiome, World, lat_lon_to_vec3, vec3_to_lat_lon_deg,
+};
 
 /// Result of picking the cursor against either the 3D globe or a 2D flat projection.
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +26,20 @@ pub struct CursorTelemetry {
     pub elevation_m: f32,
     /// Sampled mean annual temperature in Celsius at the nearest vertex.
     pub temperature_c: f32,
+    /// Annual precipitation in mm/yr.
+    pub rainfall_mm: f32,
+    /// Simplified Köppen-Geiger climate biome.
+    pub biome: KoppenBiome,
+    /// True if this cell is an inland lake or landlocked inland sea.
+    pub is_lake: bool,
+    /// Water depth in meters if `is_lake` is true.
+    pub lake_depth_m: f32,
+    /// Tectonic plate ID owning this cell.
+    pub plate_id: u16,
+    /// Oceanic or continental crust at this cell.
+    pub crust_type: CrustType,
+    /// Lithospheric crust age in Myr.
+    pub crust_age_myr: f32,
 }
 
 /// Picks the surface point under `pointer_pos` (logical egui coordinates) inside `viewport_rect`
@@ -52,6 +68,7 @@ pub fn raycast_viewport(
     let vertex_id = world.physical.nearest_vertex(hit_pos);
     let idx = vertex_id as usize;
 
+    let biome_id = world.physical.biome.get(idx).copied().unwrap_or(0);
     Some(CursorTelemetry {
         surface_pos: hit_pos,
         flat_xy,
@@ -60,6 +77,18 @@ pub fn raycast_viewport(
         vertex_id,
         elevation_m: world.physical.elevation.get(idx).copied().unwrap_or(0.0),
         temperature_c: world.physical.temperature.get(idx).copied().unwrap_or(0.0),
+        rainfall_mm: world.physical.rainfall.get(idx).copied().unwrap_or(0.0),
+        biome: KoppenBiome::from_id(biome_id),
+        is_lake: world.hydrology.is_lake.get(idx).copied().unwrap_or(false),
+        lake_depth_m: world.hydrology.lake_depth_m.get(idx).copied().unwrap_or(0.0),
+        plate_id: world.physical.plate_id.get(idx).copied().unwrap_or(0),
+        crust_type: world
+            .physical
+            .crust_type
+            .get(idx)
+            .copied()
+            .unwrap_or(CrustType::Oceanic),
+        crust_age_myr: world.physical.crust_age.get(idx).copied().unwrap_or(0.0),
     })
 }
 
@@ -177,7 +206,11 @@ fn intersect_morph_tangent_plane(
     let rel = hit - frame.center_dir;
     let dx = rel.dot(frame.east) / frame.merc_scale;
     let dy = rel.dot(frame.north) / frame.merc_scale;
-    let merc_xy = frame.merc_center + Vec2::new(dx, dy);
+    // Wrap Mercator X cleanly into [-PI, +PI] so picking works continuously across ±180° in Auto mode.
+    let mut mx = frame.merc_center.x + dx;
+    let two_pi = 2.0 * std::f32::consts::PI;
+    mx -= two_pi * (mx / two_pi).round();
+    let merc_xy = Vec2::new(mx, frame.merc_center.y + dy);
     let (lat_rad, lon_rad) = FlatProjection::WebMercator.inverse(merc_xy)?;
     Some((lat_lon_to_vec3(lat_rad, lon_rad), merc_xy))
 }

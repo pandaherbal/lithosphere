@@ -1,5 +1,5 @@
-//! `wgpu` rendering pipeline for the 3D/2D planet mesh, integrated into `eframe`
-//! via `eframe::egui_wgpu::CallbackTrait`.
+//! `wgpu` rendering pipelines for the 3D/2D planet mesh and screen-space vector rivers,
+//! integrated into `eframe` via `eframe::egui_wgpu::CallbackTrait`.
 //!
 //! Note: We always import `eframe::wgpu` directly (never a standalone `wgpu` crate)
 //! so our GPU types always match the exact version re-exported by `eframe`.
@@ -9,42 +9,47 @@ use eframe::egui;
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
 use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
-use lithosphere_core::{PhysicalPlanet, SeamSplitMesh};
+use lithosphere_core::{SeamSplitMesh, World, river_segment_crosses_antimeridian};
+use std::sync::Arc;
 
 /// Per-vertex data uploaded to the GPU for the antimeridian-split, pole-safe icosphere mesh.
-///
-/// `#[repr(C)]` guarantees predictable C-style field order in memory, while
-/// `bytemuck::Pod` + `Zeroable` lets us safely cast `&[PlanetVertex]` to `&[u8]`
-/// for zero-copy GPU buffer uploads.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct PlanetVertex {
-    /// Unit-sphere 3D position `(x, y, z)` (identical across duplicated seam vertices so
-    /// 3D Globe rendering stays 100% seamless and watertight).
+    /// Unit-sphere 3D position `(x, y, z)`.
     pub position: [f32; 3],
-    /// Pre-unwrapped spherical `(lat_rad, lon_rad)` strictly inside `[-PI/2, PI/2] x [-PI, PI]`
-    /// with zero antimeridian wrap discontinuity inside any triangle.
+    /// Pre-unwrapped spherical `(lat_rad, lon_rad)` strictly inside `[-PI/2, PI/2] x [-PI, PI]`.
     pub lat_lon: [f32; 2],
-    /// Surface elevation in meters (used starting in Phase 3; `0.0` in Phases 1–2).
+    /// Surface elevation in meters (`-11000.0 .. +9000.0`).
     pub elevation: f32,
+    /// Smooth local East/North elevation gradients (meters per radian) for hillshade.
+    pub slope_en: [f32; 2],
+    /// Tectonic visualization metadata: `[plate_hue, plate_boundary_flag]`.
+    pub plate_meta: [f32; 2],
+    /// Climate data: `[rainfall_mm, temperature_c, biome_id, current_anomaly_c]`.
+    pub climate_meta: [f32; 4],
+    /// Hydrology & override data: `[is_lake, is_locked, wind_zonal, wind_meridional]`.
+    pub hydro_meta: [f32; 4],
 }
 
 impl PlanetVertex {
-    /// Describes how `wgpu` unpacks each `PlanetVertex` into `@location(0..=2)`
-    /// of `vs_main` inside `shaders/planet.wgsl`.
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &wgpu::vertex_attr_array![
             0 => Float32x3, // position
-            1 => Float32x2, // lat_lon (unwrapped radians)
+            1 => Float32x2, // lat_lon
             2 => Float32,   // elevation
+            3 => Float32x2, // slope_en
+            4 => Float32x2, // plate_meta
+            5 => Float32x4, // climate_meta
+            6 => Float32x4, // hydro_meta
         ],
     };
 
-    /// Builds an antimeridian-split, pole-safe GPU vertex & index buffer from `PhysicalPlanet`.
-    pub fn build_mesh(planet: &PhysicalPlanet) -> (Vec<Self>, Vec<u32>) {
-        let split = SeamSplitMesh::from_planet(planet);
+    /// Builds an antimeridian-split, pole-safe GPU vertex & index buffer from `World`.
+    pub fn build_mesh(world: &World) -> (Vec<Self>, Vec<u32>) {
+        let split = SeamSplitMesh::from_world(world);
         let vertices = split
             .vertices
             .into_iter()
@@ -52,6 +57,15 @@ impl PlanetVertex {
                 position: v.position.to_array(),
                 lat_lon: [v.lat_rad, v.lon_rad],
                 elevation: v.elevation,
+                slope_en: [v.slope_e, v.slope_n],
+                plate_meta: [v.plate_color, v.plate_boundary],
+                climate_meta: [
+                    v.rainfall_mm,
+                    v.temperature_c,
+                    v.biome_id,
+                    v.current_anomaly_c,
+                ],
+                hydro_meta: [v.lake_depth_m, v.is_locked, v.wind_zonal, v.wind_meridional],
             })
             .collect();
 
@@ -59,30 +73,153 @@ impl PlanetVertex {
     }
 }
 
-/// Frame-level shader uniforms matching `struct PlanetUniforms` in `shaders/planet.wgsl`.
-///
-/// Every field is 16-byte aligned (`mat4x4` or `vec4`) to satisfy WGSL uniform layout rules.
+/// Per-vertex payload for screen-space rounded-capsule vector river polylines (`shaders/lines.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct LineVertex {
+    pub pos_a: [f32; 3],
+    pub pos_b: [f32; 3],
+    pub lat_lon_a: [f32; 2],
+    pub lat_lon_b: [f32; 2],
+    /// `[end_select (0/1), side (-1/+1), radius_a_px, radius_b_px]`.
+    pub params: [f32; 4],
+    /// `[flux_a, flux_b, stream_order, branch_max_flux]`.
+    pub flow_meta: [f32; 4],
+}
+
+impl LineVertex {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3, // pos_a
+            1 => Float32x3, // pos_b
+            2 => Float32x2, // lat_lon_a
+            3 => Float32x2, // lat_lon_b
+            4 => Float32x4, // params
+            5 => Float32x4, // flow_meta
+        ],
+    };
+
+    /// Packs extracted vector river polylines into screen-space tapered-capsule quads,
+    /// cleanly omitting segments crossing the antimeridian so flat projections never stretch.
+    pub fn build_river_mesh(world: &World) -> (Vec<Self>, Vec<u32>) {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+
+        // Refined cartographic hairline hierarchy: crisp ~0.18 px base radius on tributaries
+        // scaling gently by `sqrt(flux)` up to ~0.95 px on giant continental trunks so rivers
+        // stay delicate at globe distance and naturally proportional when zoomed in.
+        let radius_from_flux = |f: f32| -> f32 {
+            (0.14 + (f.max(0.0) / 85_000.0).sqrt() * 0.56).clamp(0.18, 0.95)
+        };
+
+        for river in &world.hydrology.rivers {
+            if river.points.len() < 2 {
+                continue;
+            }
+            let order = river.stream_order as f32;
+            let branch_max = river.max_flux;
+            for seg in river.points.windows(2) {
+                let a = seg[0];
+                let b = seg[1];
+                if river_segment_crosses_antimeridian(a, b) {
+                    continue;
+                }
+
+                let radius_a = radius_from_flux(a.flux);
+                let radius_b = radius_from_flux(b.flux);
+
+                let base = vertices.len() as u32;
+                let pa = a.pos.to_array();
+                let pb = b.pos.to_array();
+                let lla = [a.lat_rad, a.lon_rad];
+                let llb = [b.lat_rad, b.lon_rad];
+                let flow_meta = [a.flux, b.flux, order, branch_max];
+
+                vertices.push(Self {
+                    pos_a: pa,
+                    pos_b: pb,
+                    lat_lon_a: lla,
+                    lat_lon_b: llb,
+                    params: [0.0, -1.0, radius_a, radius_b],
+                    flow_meta,
+                });
+                vertices.push(Self {
+                    pos_a: pa,
+                    pos_b: pb,
+                    lat_lon_a: lla,
+                    lat_lon_b: llb,
+                    params: [0.0, 1.0, radius_a, radius_b],
+                    flow_meta,
+                });
+                vertices.push(Self {
+                    pos_a: pa,
+                    pos_b: pb,
+                    lat_lon_a: lla,
+                    lat_lon_b: llb,
+                    params: [1.0, 1.0, radius_a, radius_b],
+                    flow_meta,
+                });
+                vertices.push(Self {
+                    pos_a: pa,
+                    pos_b: pb,
+                    lat_lon_a: lla,
+                    lat_lon_b: llb,
+                    params: [1.0, -1.0, radius_a, radius_b],
+                    flow_meta,
+                });
+
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+
+        (vertices, indices)
+    }
+}
+
+/// Complete ready-to-upload planet + vector rivers mesh built off the UI thread.
+pub struct GpuWorldMeshes {
+    pub planet_vertices: Vec<PlanetVertex>,
+    pub planet_indices: Vec<u32>,
+    pub river_vertices: Vec<LineVertex>,
+    pub river_indices: Vec<u32>,
+}
+
+impl GpuWorldMeshes {
+    pub fn build(world: &World) -> Self {
+        let (planet_vertices, planet_indices) = PlanetVertex::build_mesh(world);
+        let (river_vertices, river_indices) = LineVertex::build_river_mesh(world);
+        Self {
+            planet_vertices,
+            planet_indices,
+            river_vertices,
+            river_indices,
+        }
+    }
+}
+
+pub type GpuMeshPayload = Arc<GpuWorldMeshes>;
+
+/// Frame-level shader uniforms shared by `planet.wgsl` and `lines.wgsl` (224 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct PlanetUniforms {
-    /// Combined `projection * view` matrix (column-major, right-handed, `[0, 1]` depth).
     pub view_proj: [[f32; 4]; 4],
-    /// `[cam_x, cam_y, cam_z, zoom]`.
     pub camera_pos_zoom: [f32; 4],
-    /// `[hit_x, hit_y, hit_z, active]` where `active = 1.0` when cursor hits the globe/map.
     pub hover_pos_active: [f32; 4],
     /// `[dark_mode, show_layout_guides, show_graticule, morph_t]`.
     pub flags: [f32; 4],
-    /// `[center_dir.x, center_dir.y, center_dir.z, merc_scale]` for tangent-plane `Auto` morph.
     pub morph_center_dir_scale: [f32; 4],
-    /// `[east.x, east.y, east.z, merc_center_x]`.
     pub morph_east_merc_x: [f32; 4],
-    /// `[north.x, north.y, north.z, merc_center_y]`.
     pub morph_north_merc_y: [f32; 4],
-    /// `[flat_center_x, flat_center_y, flat_half_width, flat_half_height]` for locked `Flat` mode.
     pub flat_camera: [f32; 4],
     /// `[locked_flat_mode, flat_projection_id, hover_flat_x, hover_flat_y]`.
     pub proj_params: [f32; 4],
+    /// `[visual_mode_id, sea_level_offset_m, show_plate_bounds, target_is_srgb]`.
+    pub visual_params: [f32; 4],
+    /// `[brush_radius_rad, scientific_overlay_id, viewport_w_px, viewport_h_px]`.
+    pub brush_viewport: [f32; 4],
 }
 
 impl Default for PlanetUniforms {
@@ -97,48 +234,104 @@ impl Default for PlanetUniforms {
             morph_north_merc_y: [0.0, 1.0, 0.0, 0.0],
             flat_camera: [0.0, 0.0, std::f32::consts::PI, std::f32::consts::FRAC_PI_2],
             proj_params: [0.0, 0.0, 0.0, 0.0],
+            visual_params: [1.0, 0.0, 0.0, 0.0],
+            brush_viewport: [0.0, 0.0, 1280.0, 720.0],
         }
     }
 }
 
-/// Persistent GPU objects stored inside `egui_wgpu`'s `CallbackResources` map.
+/// Persistent GPU pipelines and buffers stored inside `egui_wgpu`'s `CallbackResources`.
 pub struct PlanetGpuResources {
-    pipeline: wgpu::RenderPipeline,
+    planet_pipeline: wgpu::RenderPipeline,
+    river_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
+    vertex_capacity: usize,
     index_buffer: wgpu::Buffer,
+    index_capacity: usize,
     index_count: u32,
+    river_vertex_buffer: wgpu::Buffer,
+    river_vertex_capacity: usize,
+    river_index_buffer: wgpu::Buffer,
+    river_index_capacity: usize,
+    river_index_count: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
 impl PlanetGpuResources {
-    /// Compiles `shaders/planet.wgsl`, allocates GPU vertex/index/uniform buffers,
-    /// and registers the resources with `eframe`'s `wgpu` renderer.
-    pub fn initialize(render_state: &RenderState, planet: &PhysicalPlanet) {
+    /// Compiles `planet.wgsl` + `lines.wgsl`, allocates GPU buffers, and registers them
+    /// with `eframe`'s `wgpu` renderer.
+    pub fn initialize(render_state: &RenderState, world: &World) {
         let device = &render_state.device;
         let target_format = render_state.target_format;
 
-        // 1. Load & compile the WGSL shader module at startup.
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let planet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lithosphere_planet_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/planet.wgsl").into()),
         });
-
-        // 2. Pack the antimeridian-split, pole-safe Level-6 icosphere into GPU buffers.
-        let (vertices, indices) = PlanetVertex::build_mesh(planet);
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("planet_vertex_buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        let lines_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lithosphere_lines_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lines.wgsl").into()),
         });
 
+        let meshes = GpuWorldMeshes::build(world);
+        let vertex_capacity = meshes.planet_vertices.len().max(1);
+        let index_capacity = meshes.planet_indices.len().max(1);
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("planet_vertex_buffer"),
+            contents: bytemuck::cast_slice(&meshes.planet_vertices),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("planet_index_buffer"),
-            contents: bytemuck::cast_slice(&indices),
+            contents: bytemuck::cast_slice(&meshes.planet_indices),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
 
-        // 3. Create the per-frame uniform buffer (updated every frame via `queue.write_buffer`).
+        // Allocate non-empty river buffers (wgpu requires non-zero buffer sizes for binding).
+        let (river_vertex_buffer, river_vertex_capacity) = if meshes.river_vertices.is_empty() {
+            let dummy = [LineVertex::zeroed(); 4];
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("river_vertex_buffer"),
+                    contents: bytemuck::cast_slice(&dummy),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+                dummy.len(),
+            )
+        } else {
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("river_vertex_buffer"),
+                    contents: bytemuck::cast_slice(&meshes.river_vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+                meshes.river_vertices.len(),
+            )
+        };
+
+        let (river_index_buffer, river_index_capacity) = if meshes.river_indices.is_empty() {
+            let dummy = [0u32; 6];
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("river_index_buffer"),
+                    contents: bytemuck::cast_slice(&dummy),
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                }),
+                dummy.len(),
+            )
+        } else {
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("river_index_buffer"),
+                    contents: bytemuck::cast_slice(&meshes.river_indices),
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                }),
+                meshes.river_indices.len(),
+            )
+        };
+
         let initial_uniforms = PlanetUniforms::default();
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("planet_uniform_buffer"),
@@ -146,7 +339,6 @@ impl PlanetGpuResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        // 4. Bind Group Layout & Bind Group: exposes `uniform_buffer` at `@group(0) @binding(0)`.
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("planet_uniform_bind_group_layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -170,21 +362,18 @@ impl PlanetGpuResources {
             }],
         });
 
-        // 5. Pipeline Layout & Render Pipeline.
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("planet_pipeline_layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
 
-        // Both the 3D unit sphere AND all 4 flat 2D projections preserve outward CCW triangle
-        // winding, so `cull_mode: Some(Face::Back)` draws only the front hemisphere in 3D and
-        // every map polygon cleanly in 2D without needing a separate depth attachment.
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        // 1. Main Planet Surface Pipeline (Depth32Float write enabled).
+        let planet_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("planet_render_pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &planet_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[Some(PlanetVertex::LAYOUT)],
@@ -198,14 +387,65 @@ impl PlanetGpuResources {
                 polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
             },
-            depth_stencil: None,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState {
                 count: 1,
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &planet_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 2. Screen-Space Vector River Pipeline (depth test against planet, read-only depth, alpha blended).
+        let river_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("river_lines_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &lines_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(LineVertex::LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None, // Screen-space expanded quads can face either winding cleanly
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &lines_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -219,10 +459,18 @@ impl PlanetGpuResources {
         });
 
         let resources = Self {
-            pipeline,
+            planet_pipeline,
+            river_pipeline,
             vertex_buffer,
+            vertex_capacity,
             index_buffer,
-            index_count: indices.len() as u32,
+            index_capacity,
+            index_count: meshes.planet_indices.len() as u32,
+            river_vertex_buffer,
+            river_vertex_capacity,
+            river_index_buffer,
+            river_index_capacity,
+            river_index_count: meshes.river_indices.len() as u32,
             uniform_buffer,
             bind_group,
         };
@@ -233,15 +481,87 @@ impl PlanetGpuResources {
             .callback_resources
             .insert(resources);
     }
+
+    fn upload_meshes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &GpuWorldMeshes) {
+        if meshes.planet_vertices.len() <= self.vertex_capacity {
+            queue.write_buffer(
+                &self.vertex_buffer,
+                0,
+                bytemuck::cast_slice(&meshes.planet_vertices),
+            );
+        } else {
+            self.vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("planet_vertex_buffer"),
+                contents: bytemuck::cast_slice(&meshes.planet_vertices),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+            self.vertex_capacity = meshes.planet_vertices.len();
+        }
+
+        if meshes.planet_indices.len() <= self.index_capacity {
+            queue.write_buffer(
+                &self.index_buffer,
+                0,
+                bytemuck::cast_slice(&meshes.planet_indices),
+            );
+        } else {
+            self.index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("planet_index_buffer"),
+                contents: bytemuck::cast_slice(&meshes.planet_indices),
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            });
+            self.index_capacity = meshes.planet_indices.len();
+        }
+        self.index_count = meshes.planet_indices.len() as u32;
+
+        // Upload vector river buffers.
+        if !meshes.river_vertices.is_empty() && !meshes.river_indices.is_empty() {
+            if meshes.river_vertices.len() <= self.river_vertex_capacity {
+                queue.write_buffer(
+                    &self.river_vertex_buffer,
+                    0,
+                    bytemuck::cast_slice(&meshes.river_vertices),
+                );
+            } else {
+                self.river_vertex_buffer =
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("river_vertex_buffer"),
+                        contents: bytemuck::cast_slice(&meshes.river_vertices),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    });
+                self.river_vertex_capacity = meshes.river_vertices.len();
+            }
+
+            if meshes.river_indices.len() <= self.river_index_capacity {
+                queue.write_buffer(
+                    &self.river_index_buffer,
+                    0,
+                    bytemuck::cast_slice(&meshes.river_indices),
+                );
+            } else {
+                self.river_index_buffer =
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("river_index_buffer"),
+                        contents: bytemuck::cast_slice(&meshes.river_indices),
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    });
+                self.river_index_capacity = meshes.river_indices.len();
+            }
+            self.river_index_count = meshes.river_indices.len() as u32;
+        } else {
+            self.river_index_count = 0;
+        }
+    }
 }
 
-/// Per-frame `egui_wgpu` paint callback submitted inside the central viewport panel.
+/// Per-frame `egui_wgpu` paint callback rendering the planet surface followed by vector rivers.
 pub struct PlanetPaintCallback {
     pub uniforms: PlanetUniforms,
+    pub mesh_update: Option<GpuMeshPayload>,
+    pub show_rivers: bool,
 }
 
 impl PlanetPaintCallback {
-    /// Wraps this callback into an `egui::PaintCallback` scoped to `viewport_rect`.
     pub fn into_paint_callback(self, viewport_rect: egui::Rect) -> egui::PaintCallback {
         egui_wgpu::Callback::new_paint_callback(viewport_rect, self)
     }
@@ -250,14 +570,16 @@ impl PlanetPaintCallback {
 impl CallbackTrait for PlanetPaintCallback {
     fn prepare(
         &self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen_descriptor: &ScreenDescriptor,
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(res) = callback_resources.get::<PlanetGpuResources>() {
-            // Upload this frame's camera, morph state, projection ID, hover reticle, and theme flags.
+        if let Some(res) = callback_resources.get_mut::<PlanetGpuResources>() {
+            if let Some(meshes) = &self.mesh_update {
+                res.upload_meshes(device, queue, meshes);
+            }
             queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
         }
         Vec::new()
@@ -270,11 +592,22 @@ impl CallbackTrait for PlanetPaintCallback {
         callback_resources: &CallbackResources,
     ) {
         if let Some(res) = callback_resources.get::<PlanetGpuResources>() {
-            render_pass.set_pipeline(&res.pipeline);
+            // 1. Draw the planet mesh (writes depth to Depth32Float).
+            render_pass.set_pipeline(&res.planet_pipeline);
             render_pass.set_bind_group(0, &res.bind_group, &[]);
             render_pass.set_vertex_buffer(0, res.vertex_buffer.slice(..));
             render_pass.set_index_buffer(res.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             render_pass.draw_indexed(0..res.index_count, 0, 0..1);
+
+            // 2. Draw camera-facing vector river polylines on top using the same depth buffer.
+            if self.show_rivers && res.river_index_count > 0 {
+                render_pass.set_pipeline(&res.river_pipeline);
+                render_pass.set_bind_group(0, &res.bind_group, &[]);
+                render_pass.set_vertex_buffer(0, res.river_vertex_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(res.river_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                render_pass.draw_indexed(0..res.river_index_count, 0, 0..1);
+            }
         }
     }
 }

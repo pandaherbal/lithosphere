@@ -6,10 +6,12 @@
 //! - Along the Equator, `lon in [-PI, +PI]` maps to `x in [-PI, +PI]`.
 //! - `+X` points East, `+Y` points North (matching our 3D CCW triangle winding).
 
-use crate::sphere::{lat_lon_to_vec3, vec3_to_lat_lon};
-use crate::world::PhysicalPlanet;
+use crate::sphere::{NO_NEIGHBOR, lat_lon_to_vec3, vec3_to_lat_lon};
+use crate::world::{PhysicalPlanet, World};
 use glam::{Vec2, Vec3};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 /// Standard Web Mercator (EPSG:3857) latitude cutoff: `atan(sinh(PI)) ≈ 85.05112878°`.
@@ -232,6 +234,29 @@ pub struct SeamSplitVertex {
     pub lon_rad: f32,
     /// Surface elevation in meters.
     pub elevation: f32,
+    /// Smooth local East/North elevation gradients (meters per radian) for multi-directional hillshade.
+    pub slope_e: f32,
+    pub slope_n: f32,
+    /// Normalized plate hue seed (`0.0..1.0`) for Scientific Plate visualization.
+    pub plate_color: f32,
+    /// `1.0` on tectonic plate boundary cells, `0.0` in plate interiors.
+    pub plate_boundary: f32,
+    /// Annual precipitation in mm/yr (`climate.rs`).
+    pub rainfall_mm: f32,
+    /// Mean annual temperature in Celsius (`climate.rs`).
+    pub temperature_c: f32,
+    /// Köppen-Geiger biome ID (`0..=15` as f32).
+    pub biome_id: f32,
+    /// Coastal / ocean gyre thermal anomaly in Celsius (`-6..+6`).
+    pub current_anomaly_c: f32,
+    /// Lake water depth in meters (`0.0` on dry land and connected ocean, `> 0.0` inside lakes/inland seas).
+    pub lake_depth_m: f32,
+    /// `1.0` on erosion-locked user cells (`overrides.rs`), `0.0` otherwise.
+    pub is_locked: f32,
+    /// Zonal (East-West) prevailing wind component (`-1..+1`).
+    pub wind_zonal: f32,
+    /// Meridional (North-South) prevailing wind component (`-1..+1`).
+    pub wind_meridional: f32,
 }
 
 /// Render-ready mesh derived from `PhysicalPlanet` with:
@@ -251,30 +276,141 @@ pub struct SeamSplitMesh {
 struct TriVert {
     pos: Vec3,
     elev: f32,
+    slope_e: f32,
+    slope_n: f32,
+    plate_color: f32,
+    plate_boundary: f32,
+    rainfall_mm: f32,
+    temperature_c: f32,
+    biome_id: f32,
+    current_anomaly_c: f32,
+    lake_depth_m: f32,
+    is_locked: f32,
+    wind_zonal: f32,
+    wind_meridional: f32,
 }
 
 impl SeamSplitMesh {
-    /// Builds a tear-free, pole-safe render mesh from a `PhysicalPlanet`.
+    /// Builds a tear-free, pole-safe render mesh from a `PhysicalPlanet` using default metadata.
     pub fn from_planet(planet: &PhysicalPlanet) -> Self {
-        let mut vertices: Vec<SeamSplitVertex> = Vec::with_capacity(planet.positions.len() + 2048);
+        Self::from_planet_full(planet, &HashMap::new(), &[], &[], &[], 0.0)
+    }
+
+    /// Builds a tear-free, pole-safe render mesh from a complete `World` including
+    /// smooth hillshade slopes, plate metadata, climate, biomes, lakes, and locked cells.
+    pub fn from_world(world: &World) -> Self {
+        let plate_colors = world.tectonics.plate_color_lookup();
+        Self::from_planet_full(
+            &world.physical,
+            &plate_colors,
+            &world.climate_diag.current_anomaly_c,
+            &world.hydrology.lake_shore_sdf,
+            &world.overrides.locked_cells,
+            world.hydrology_config.sea_level_offset_m,
+        )
+    }
+
+    /// Builds a tear-free, pole-safe render mesh with smooth per-vertex hillshade slopes
+    /// and complete tectonic, climate, hydrology, and override metadata.
+    pub fn from_planet_full(
+        planet: &PhysicalPlanet,
+        plate_colors: &HashMap<u16, f32>,
+        current_anomaly_c: &[f32],
+        lake_depth_m: &[f32],
+        locked_cells: &[bool],
+        sea_level_offset_m: f32,
+    ) -> Self {
+        let n = planet.positions.len();
+
+        // Compute smooth local East/North elevation gradients, plate boundaries, and wind projections.
+        let derived: Vec<(f32, f32, f32, f32, f32)> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let p = planet.positions[i];
+                let z0 = planet.elevation[i];
+                let pid0 = planet.plate_id[i];
+                let east = Vec3::Y.cross(p).normalize_or(Vec3::X);
+                let north = p.cross(east).normalize_or(Vec3::Y);
+
+                let mut ge = 0.0_f32;
+                let mut we = 0.0_f32;
+                let mut gn = 0.0_f32;
+                let mut wn = 0.0_f32;
+                let mut is_boundary = 0.0_f32;
+
+                for &nbr in &planet.neighbors[i] {
+                    if nbr == NO_NEIGHBOR {
+                        continue;
+                    }
+                    let ni = nbr as usize;
+                    if planet.plate_id[ni] != pid0 {
+                        is_boundary = 1.0;
+                    }
+                    let dp = planet.positions[ni] - p;
+                    let de = dp.dot(east);
+                    let dn = dp.dot(north);
+                    let dz = planet.elevation[ni] - z0;
+                    ge += dz * de;
+                    we += de * de;
+                    gn += dz * dn;
+                    wn += dn * dn;
+                }
+
+                let slope_e = if we > 1e-8 { ge / we } else { 0.0 };
+                let slope_n = if wn > 1e-8 { gn / wn } else { 0.0 };
+                let w = planet.wind.get(i).copied().unwrap_or(Vec3::ZERO);
+                let wz = w.dot(east);
+                let wm = w.dot(north);
+                (slope_e, slope_n, is_boundary, wz, wm)
+            })
+            .collect();
+
+        let plate_color_for = |pid: u16| -> f32 {
+            plate_colors
+                .get(&pid)
+                .copied()
+                .unwrap_or_else(|| ((pid as f32) * 0.618_034).fract())
+        };
+
+        let mut vertices: Vec<SeamSplitVertex> = Vec::with_capacity(n + 2048);
         let mut indices: Vec<u32> = Vec::with_capacity(planet.triangles.len() * 3 + 4096);
 
         // Reuse original vertex indices for the ~98% of vertices that never touch the seam/poles.
-        let mut base_index_map: Vec<u32> = vec![u32::MAX; planet.positions.len()];
+        let mut base_index_map: Vec<u32> = vec![u32::MAX; n];
+
+        let make_tri_vert = |idx: u32| -> TriVert {
+            let i = idx as usize;
+            let (slope_e, slope_n, plate_boundary, wind_zonal, wind_meridional) = derived[i];
+            // Only pass positive signed lake waterline depth to the GPU for ABOVE-sea-level
+            // highland lakes (negative outside & on below-sea-level inland seas so coastlines
+            // contour smoothly at `0.0` with zero stacked double-shorelines).
+            let gpu_lake_depth = if planet.elevation[i] > sea_level_offset_m {
+                lake_depth_m.get(i).copied().unwrap_or(-500.0)
+            } else {
+                -500.0
+            };
+            TriVert {
+                pos: planet.positions[i],
+                elev: planet.elevation[i],
+                slope_e,
+                slope_n,
+                plate_color: plate_color_for(planet.plate_id[i]),
+                plate_boundary,
+                rainfall_mm: planet.rainfall.get(i).copied().unwrap_or(0.0),
+                temperature_c: planet.temperature.get(i).copied().unwrap_or(0.0),
+                biome_id: planet.biome.get(i).copied().unwrap_or(0) as f32,
+                current_anomaly_c: current_anomaly_c.get(i).copied().unwrap_or(0.0),
+                lake_depth_m: gpu_lake_depth,
+                is_locked: if locked_cells.get(i).copied().unwrap_or(false) { 1.0 } else { 0.0 },
+                wind_zonal,
+                wind_meridional,
+            }
+        };
 
         for &[ia, ib, ic] in &planet.triangles {
-            let va = TriVert {
-                pos: planet.positions[ia as usize],
-                elev: planet.elevation[ia as usize],
-            };
-            let vb = TriVert {
-                pos: planet.positions[ib as usize],
-                elev: planet.elevation[ib as usize],
-            };
-            let vc = TriVert {
-                pos: planet.positions[ic as usize],
-                elev: planet.elevation[ic as usize],
-            };
+            let va = make_tri_vert(ia);
+            let vb = make_tri_vert(ib);
+            let vc = make_tri_vert(ic);
 
             // Fast path: interior triangle that neither touches a pole nor crosses the antimeridian.
             if !triangle_needs_splitting(va.pos, vb.pos, vc.pos) {
@@ -284,13 +420,7 @@ impl SeamSplitMesh {
                         mapped
                     } else {
                         let (lat_rad, lon_rad) = vec3_to_lat_lon(tv.pos);
-                        let new_idx = vertices.len() as u32;
-                        vertices.push(SeamSplitVertex {
-                            position: tv.pos,
-                            lat_rad,
-                            lon_rad,
-                            elevation: tv.elev,
-                        });
+                        let new_idx = push_vert(&mut vertices, tv, lat_rad, lon_rad);
                         base_index_map[orig_idx as usize] = new_idx;
                         new_idx
                     };
@@ -353,6 +483,18 @@ fn split_enclosing_pole(
             let pole_v = TriVert {
                 pos: pole,
                 elev: (a.elev + b.elev + c.elev) / 3.0,
+                slope_e: (a.slope_e + b.slope_e + c.slope_e) / 3.0,
+                slope_n: (a.slope_n + b.slope_n + c.slope_n) / 3.0,
+                plate_color: a.plate_color,
+                plate_boundary: (a.plate_boundary + b.plate_boundary + c.plate_boundary) / 3.0,
+                rainfall_mm: (a.rainfall_mm + b.rainfall_mm + c.rainfall_mm) / 3.0,
+                temperature_c: (a.temperature_c + b.temperature_c + c.temperature_c) / 3.0,
+                biome_id: a.biome_id,
+                current_anomaly_c: (a.current_anomaly_c + b.current_anomaly_c + c.current_anomaly_c) / 3.0,
+                lake_depth_m: (a.lake_depth_m + b.lake_depth_m + c.lake_depth_m) / 3.0,
+                is_locked: (a.is_locked + b.is_locked + c.is_locked) / 3.0,
+                wind_zonal: (a.wind_zonal + b.wind_zonal + c.wind_zonal) / 3.0,
+                wind_meridional: (a.wind_meridional + b.wind_meridional + c.wind_meridional) / 3.0,
             };
             out[0] = [a, b, pole_v];
             out[1] = [b, c, pole_v];
@@ -459,7 +601,35 @@ fn clip_triangle_halfspace(tri: &[TriVert; 3], keep_east: bool) -> Vec<TriVert> 
             pos.x = 0.0;
             pos = pos.normalize();
             let elev = curr.elev + (next.elev - curr.elev) * t;
-            out.push(TriVert { pos, elev });
+            let slope_e = curr.slope_e + (next.slope_e - curr.slope_e) * t;
+            let slope_n = curr.slope_n + (next.slope_n - curr.slope_n) * t;
+            let plate_color = if t < 0.5 { curr.plate_color } else { next.plate_color };
+            let plate_boundary = curr.plate_boundary + (next.plate_boundary - curr.plate_boundary) * t;
+            let rainfall_mm = curr.rainfall_mm + (next.rainfall_mm - curr.rainfall_mm) * t;
+            let temperature_c = curr.temperature_c + (next.temperature_c - curr.temperature_c) * t;
+            let biome_id = if t < 0.5 { curr.biome_id } else { next.biome_id };
+            let current_anomaly_c =
+                curr.current_anomaly_c + (next.current_anomaly_c - curr.current_anomaly_c) * t;
+            let lake_depth_m = curr.lake_depth_m + (next.lake_depth_m - curr.lake_depth_m) * t;
+            let is_locked = curr.is_locked + (next.is_locked - curr.is_locked) * t;
+            let wind_zonal = curr.wind_zonal + (next.wind_zonal - curr.wind_zonal) * t;
+            let wind_meridional = curr.wind_meridional + (next.wind_meridional - curr.wind_meridional) * t;
+            out.push(TriVert {
+                pos,
+                elev,
+                slope_e,
+                slope_n,
+                plate_color,
+                plate_boundary,
+                rainfall_mm,
+                temperature_c,
+                biome_id,
+                current_anomaly_c,
+                lake_depth_m,
+                is_locked,
+                wind_zonal,
+                wind_meridional,
+            });
         }
     }
 
@@ -513,10 +683,10 @@ fn emit_single_side_triangle(
         // Emit polar trapezoid `(u, v, p_v, p_u)` as two CCW triangles `(u, v, p_v)` and `(u, p_v, p_u)`.
         // In 3D Globe mode `p_u.position == p_v.position == (0, ±1, 0)`, so `(u, p_v, p_u)` has zero area
         // and `(u, v, p_v)` is the exact original spherical triangle!
-        let iu = push_vert(vertices, u.pos, lat_u, lon_u, u.elev);
-        let iv = push_vert(vertices, v.pos, lat_v, lon_v, v.elev);
-        let ipv = push_vert(vertices, p.pos, lat_p, lon_v, p.elev);
-        let ipu = push_vert(vertices, p.pos, lat_p, lon_u, p.elev);
+        let iu = push_vert(vertices, u, lat_u, lon_u);
+        let iv = push_vert(vertices, v, lat_v, lon_v);
+        let ipv = push_vert(vertices, p, lat_p, lon_v);
+        let ipu = push_vert(vertices, p, lat_p, lon_u);
 
         indices.extend_from_slice(&[iu, iv, ipv, iu, ipv, ipu]);
         return;
@@ -526,9 +696,9 @@ fn emit_single_side_triangle(
     let (lat_b, lon_b) = lat_lon_on_side(b.pos, side_east);
     let (lat_c, lon_c) = lat_lon_on_side(c.pos, side_east);
 
-    let ia = push_vert(vertices, a.pos, lat_a, lon_a, a.elev);
-    let ib = push_vert(vertices, b.pos, lat_b, lon_b, b.elev);
-    let ic = push_vert(vertices, c.pos, lat_c, lon_c, c.elev);
+    let ia = push_vert(vertices, a, lat_a, lon_a);
+    let ib = push_vert(vertices, b, lat_b, lon_b);
+    let ic = push_vert(vertices, c, lat_c, lon_c);
     indices.extend_from_slice(&[ia, ib, ic]);
 }
 
@@ -546,17 +716,28 @@ fn lat_lon_on_side(pos: Vec3, side_east: bool) -> (f32, f32) {
 #[inline]
 fn push_vert(
     vertices: &mut Vec<SeamSplitVertex>,
-    position: Vec3,
+    tv: TriVert,
     lat_rad: f32,
     lon_rad: f32,
-    elevation: f32,
 ) -> u32 {
     let idx = vertices.len() as u32;
     vertices.push(SeamSplitVertex {
-        position,
+        position: tv.pos,
         lat_rad,
         lon_rad,
-        elevation,
+        elevation: tv.elev,
+        slope_e: tv.slope_e,
+        slope_n: tv.slope_n,
+        plate_color: tv.plate_color,
+        plate_boundary: tv.plate_boundary,
+        rainfall_mm: tv.rainfall_mm,
+        temperature_c: tv.temperature_c,
+        biome_id: tv.biome_id,
+        current_anomaly_c: tv.current_anomaly_c,
+        lake_depth_m: tv.lake_depth_m,
+        is_locked: tv.is_locked,
+        wind_zonal: tv.wind_zonal,
+        wind_meridional: tv.wind_meridional,
     });
     idx
 }

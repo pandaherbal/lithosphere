@@ -2,6 +2,7 @@
 
 mod app;
 mod camera;
+mod labels;
 mod renderer;
 mod tools;
 mod ui;
@@ -16,6 +17,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([860.0, 560.0]),
         renderer: eframe::Renderer::Wgpu,
+        depth_buffer: 32,
         centered: true,
         ..Default::default()
     };

@@ -1,16 +1,59 @@
-//! Top-level desktop application state, background worker bridge, viewport interaction,
-//! and `eframe::App` implementation.
+//! Top-level desktop application state, background simulation worker bridge,
+//! interactive 3D/2D hybrid paint brushes, viewport interaction, and `eframe::App`.
 
 use crate::camera::GlobeCamera;
-use crate::renderer::{PlanetGpuResources, PlanetPaintCallback, PlanetUniforms};
+use crate::labels::{self, LabelVisibility};
+use crate::renderer::{
+    GpuMeshPayload, GpuWorldMeshes, PlanetGpuResources, PlanetPaintCallback, PlanetUniforms,
+};
 use crate::tools::{CursorTelemetry, raycast_viewport};
 use crate::ui::{self, ThemePalette};
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, Color32, PointerButton, Pos2, Sense, Vec2};
-use lithosphere_core::{DirtyStages, FlatProjection, PoliticalEra, World};
+use glam::Vec3;
+use lithosphere_core::{
+    ClimateConfig, DirtyStages, ExportVisualStyle, FlatProjection, HydrologyConfig,
+    LithoProjectFile, PaintBrushTool, PoliticalEra, ProjectPreferences, ProjectionExportConfig,
+    TectonicConfig, WilsonStatus, World, XyzTileExportConfig, export_heightmap_16bit_png,
+    export_projection_png, export_xyz_tiles, load_project_file, save_project_file,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Default deterministic seed for initial startup.
 const INITIAL_SEED: u64 = 2026_0101;
+
+/// User-selectable playback speed presets for live tectonics animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackSpeed {
+    Quarter,
+    Half,
+    Normal,
+    Double,
+}
+
+impl PlaybackSpeed {
+    pub const ALL: [Self; 4] = [Self::Quarter, Self::Half, Self::Normal, Self::Double];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Quarter => "0.25x",
+            Self::Half => "0.5x",
+            Self::Normal => "1x",
+            Self::Double => "2x",
+        }
+    }
+
+    pub const fn tick_interval_ms(self) -> u128 {
+        match self {
+            Self::Quarter => 640,
+            Self::Half => 360,
+            Self::Normal => 180,
+            Self::Double => 90,
+        }
+    }
+}
 
 /// Active UI theme (Section 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +100,7 @@ impl ActiveStage {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::Tectonics => "Plates, Wilson cycle & seed",
-            Self::TerrainClimate => "Elevation, climate & rivers",
+            Self::TerrainClimate => "Brushes, climate & rivers",
             Self::WorldEra => "Cultures, eras & polities",
             Self::StyleExport => "Projections, style & output",
         }
@@ -101,12 +144,102 @@ pub enum VisualMode {
 }
 
 impl VisualMode {
+    pub const ALL: [Self; 4] = [
+        Self::GoogleMaps,
+        Self::TopographicAtlas,
+        Self::Satellite,
+        Self::Scientific,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::GoogleMaps => "Google Maps Style",
             Self::TopographicAtlas => "Topographic Atlas",
             Self::Satellite => "Earth-like Satellite",
             Self::Scientific => "Scientific Overlays",
+        }
+    }
+
+    pub const fn shader_id(self) -> u32 {
+        match self {
+            Self::GoogleMaps => 0,
+            Self::TopographicAtlas => 1,
+            Self::Satellite => 2,
+            Self::Scientific => 3,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Self {
+        match id {
+            0 => Self::GoogleMaps,
+            1 => Self::TopographicAtlas,
+            2 => Self::Satellite,
+            _ => Self::Scientific,
+        }
+    }
+
+    pub const fn to_export_style(self, overlay: ScientificOverlay) -> ExportVisualStyle {
+        match self {
+            Self::GoogleMaps => ExportVisualStyle::GoogleMaps,
+            Self::TopographicAtlas => ExportVisualStyle::TopographicAtlas,
+            Self::Satellite => ExportVisualStyle::Satellite,
+            Self::Scientific => ExportVisualStyle::Scientific(overlay.shader_id() as u8),
+        }
+    }
+}
+
+/// Sub-modes available when `VisualMode::Scientific` is active (Section 6.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScientificOverlay {
+    #[default]
+    TectonicPlates,
+    ElevationHeatmap,
+    Rainfall,
+    Temperature,
+    KoppenClimate,
+    WindsAndCurrents,
+}
+
+impl ScientificOverlay {
+    pub const ALL: [Self; 6] = [
+        Self::TectonicPlates,
+        Self::ElevationHeatmap,
+        Self::Rainfall,
+        Self::Temperature,
+        Self::KoppenClimate,
+        Self::WindsAndCurrents,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TectonicPlates => "Tectonic Plates",
+            Self::ElevationHeatmap => "Elevation Heatmap",
+            Self::Rainfall => "Rainfall (mm/yr)",
+            Self::Temperature => "Temperature (C)",
+            Self::KoppenClimate => "Koppen-Geiger Climate",
+            Self::WindsAndCurrents => "Winds & Ocean Currents",
+        }
+    }
+
+    pub const fn shader_id(self) -> u32 {
+        match self {
+            Self::TectonicPlates => 0,
+            Self::ElevationHeatmap => 1,
+            Self::Rainfall => 2,
+            Self::Temperature => 3,
+            Self::KoppenClimate => 4,
+            Self::WindsAndCurrents => 5,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Self {
+        match id {
+            0 => Self::TectonicPlates,
+            1 => Self::ElevationHeatmap,
+            2 => Self::Rainfall,
+            3 => Self::Temperature,
+            4 => Self::KoppenClimate,
+            _ => Self::WindsAndCurrents,
         }
     }
 }
@@ -119,11 +252,64 @@ pub enum CountryLabelMode {
 }
 
 enum WorkerRequest {
-    RebuildWorld { seed: u64 },
+    RebuildWorld {
+        seed: u64,
+        config: TectonicConfig,
+        climate: ClimateConfig,
+        hydrology: HydrologyConfig,
+    },
+    StepTectonics {
+        dt_myr: f32,
+    },
+    SetFrozen(bool),
+    PaintStamp {
+        center: Vec3,
+        tool: PaintBrushTool,
+        radius_rad: f32,
+        strength: f32,
+        flatten_target_m: f32,
+    },
+    ClearTerrainOverrides,
+    RebuildSurface {
+        climate: ClimateConfig,
+        hydrology: HydrologyConfig,
+    },
+    SubdivideToHighRes,
+    SaveProject {
+        path: PathBuf,
+        preferences: ProjectPreferences,
+    },
+    LoadProject {
+        path: PathBuf,
+    },
+    ExportProjectionPng {
+        path: PathBuf,
+        config: ProjectionExportConfig,
+    },
+    ExportHeightmap {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+    },
+    ExportXyzTiles {
+        dir: PathBuf,
+        config: XyzTileExportConfig,
+    },
 }
 
 enum WorkerResponse {
-    WorldReady(Box<World>),
+    WorldUpdated {
+        world: Box<World>,
+        mesh: GpuMeshPayload,
+    },
+    ProjectLoaded {
+        world: Box<World>,
+        preferences: ProjectPreferences,
+        mesh: GpuMeshPayload,
+    },
+    StatusProgress(String),
+    TaskCompleted(String),
+    TaskFailed(String),
 }
 
 /// Main `eframe` application state for Lithosphere.
@@ -139,22 +325,44 @@ pub struct LithosphereApp {
     pub inspector_open: bool,
     pub show_layout_guides: bool,
     pub show_graticule: bool,
+    pub show_plate_boundaries: bool,
+    pub show_rivers: bool,
     pub show_borders: bool,
     pub show_labels: bool,
+    pub label_visibility: LabelVisibility,
     pub view_mode: ViewMode,
     pub flat_projection: FlatProjection,
     pub visual_mode: VisualMode,
+    pub scientific_overlay: ScientificOverlay,
     pub country_label_mode: CountryLabelMode,
 
-    // Stage control state
+    // Stage 4: Export configuration & transient status feedback
+    pub export_png_width: u32,
+    pub export_heightmap_width: u32,
+    pub export_tile_max_zoom: u8,
+    pub export_tile_size: u32,
+    pub status_toast: Option<(String, bool, Instant)>,
+
+    // Stage 1: Tectonics state
     pub seed_input: String,
     pub tectonics_playing: bool,
+    pub playback_speed: PlaybackSpeed,
     pub plate_count_setting: u8,
     pub continental_ratio_setting: f32,
     pub dt_myr_setting: f32,
+
+    // Stage 2: Hybrid Paint Brushes, Climate & Hydrology state
+    pub brush_tool: PaintBrushTool,
+    pub brush_radius_deg: f32,
+    pub brush_strength: f32,
+    flatten_target_m: f32,
+    last_paint_stamp: Instant,
+    stroke_needs_surface_rebuild: bool,
     pub moisture_setting: f32,
     pub erosion_setting: f32,
     pub sea_level_offset_m: f32,
+
+    // Stage 3: World & Era state
     pub selected_era: PoliticalEra,
     pub max_countries: u16,
     pub bordergore: f32,
@@ -163,35 +371,239 @@ pub struct LithosphereApp {
     worker_tx: Sender<WorkerRequest>,
     worker_rx: Receiver<WorkerResponse>,
     pub worker_busy: bool,
+    pub worker_status_label: String,
+    pending_gpu_mesh: Option<GpuMeshPayload>,
+    last_play_dispatch: Instant,
+    target_is_srgb: bool,
 }
 
 impl LithosphereApp {
-    /// Initializes the Level-6 world, compiles the `wgpu` planet pipeline,
-    /// spawns the background simulation worker, and configures the Ink & Paper theme.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let world = World::new(INITIAL_SEED);
+        let initial_config = TectonicConfig::default();
+        let world = World::with_config(INITIAL_SEED, initial_config);
 
-        // Apply the default Warm Drafting Paper theme immediately on startup.
         ui::apply_theme(&cc.egui_ctx, ThemeMode::Paper);
 
-        // Initialize the wgpu planet rendering pipeline on eframe's shared RenderState.
-        if let Some(render_state) = &cc.wgpu_render_state {
-            PlanetGpuResources::initialize(render_state, &world.physical);
-        }
+        let target_is_srgb = if let Some(render_state) = &cc.wgpu_render_state {
+            PlanetGpuResources::initialize(render_state, &world);
+            render_state.target_format.is_srgb()
+        } else {
+            false
+        };
 
-        // Background worker thread keeps world rebuilds and future physics off the UI thread.
+        // Background worker owns the authoritative `World` (including per-plate rigid buffers).
         let (worker_tx, req_rx) = crossbeam_channel::unbounded::<WorkerRequest>();
         let (resp_tx, worker_rx) = crossbeam_channel::unbounded::<WorkerResponse>();
         let repaint_ctx = cc.egui_ctx.clone();
+        let mut worker_world = world.clone();
+
+        let make_ui_snapshot = |w: &World| -> Box<World> {
+            let mut snap = w.clone();
+            for plate in &mut snap.tectonics.plates {
+                plate.cells.clear();
+                plate.cells.shrink_to_fit();
+            }
+            Box::new(snap)
+        };
+        let ui_world = *make_ui_snapshot(&world);
 
         std::thread::Builder::new()
             .name("lithosphere-sim-worker".to_string())
             .spawn(move || {
                 while let Ok(req) = req_rx.recv() {
                     match req {
-                        WorkerRequest::RebuildWorld { seed } => {
-                            let rebuilt = World::new(seed);
-                            let _ = resp_tx.send(WorkerResponse::WorldReady(Box::new(rebuilt)));
+                        WorkerRequest::RebuildWorld {
+                            seed,
+                            config,
+                            climate,
+                            hydrology,
+                        } => {
+                            let mut w = World::with_config(seed, config);
+                            w.climate_config = climate;
+                            w.hydrology_config = hydrology;
+                            w.rebuild_surface_and_hydrology();
+                            worker_world = w;
+                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let _ = resp_tx.send(WorkerResponse::WorldUpdated {
+                                world: make_ui_snapshot(&worker_world),
+                                mesh,
+                            });
+                            repaint_ctx.request_repaint();
+                        }
+                        WorkerRequest::StepTectonics { dt_myr } => {
+                            worker_world.step_tectonics(dt_myr);
+                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let _ = resp_tx.send(WorkerResponse::WorldUpdated {
+                                world: make_ui_snapshot(&worker_world),
+                                mesh,
+                            });
+                            repaint_ctx.request_repaint();
+                        }
+                        WorkerRequest::SetFrozen(frozen) => {
+                            worker_world.tectonics.frozen = frozen;
+                            worker_world.tectonics.status = if frozen {
+                                WilsonStatus::Frozen
+                            } else {
+                                WilsonStatus::NnrActive
+                            };
+                        }
+                        WorkerRequest::PaintStamp {
+                            center,
+                            tool,
+                            radius_rad,
+                            strength,
+                            flatten_target_m,
+                        } => {
+                            if worker_world.apply_brush_stamp(
+                                center,
+                                tool,
+                                radius_rad,
+                                strength,
+                                flatten_target_m,
+                            ) {
+                                let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                                let _ = resp_tx.send(WorkerResponse::WorldUpdated {
+                                    world: make_ui_snapshot(&worker_world),
+                                    mesh,
+                                });
+                                repaint_ctx.request_repaint();
+                            }
+                        }
+                        WorkerRequest::ClearTerrainOverrides => {
+                            worker_world.overrides.clear_terrain_edits();
+                            worker_world.rebuild_surface_and_hydrology();
+                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let _ = resp_tx.send(WorkerResponse::WorldUpdated {
+                                world: make_ui_snapshot(&worker_world),
+                                mesh,
+                            });
+                            repaint_ctx.request_repaint();
+                        }
+                        WorkerRequest::RebuildSurface { climate, hydrology } => {
+                            worker_world.climate_config = climate;
+                            worker_world.hydrology_config = hydrology;
+                            worker_world.rebuild_surface_and_hydrology();
+                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let _ = resp_tx.send(WorkerResponse::WorldUpdated {
+                                world: make_ui_snapshot(&worker_world),
+                                mesh,
+                            });
+                            repaint_ctx.request_repaint();
+                        }
+                        WorkerRequest::SubdivideToHighRes => {
+                            if worker_world.subdivide_to_high_res() {
+                                let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                                let _ = resp_tx.send(WorkerResponse::WorldUpdated {
+                                    world: make_ui_snapshot(&worker_world),
+                                    mesh,
+                                });
+                                repaint_ctx.request_repaint();
+                            }
+                        }
+                        WorkerRequest::SaveProject { path, preferences } => {
+                            let proj = LithoProjectFile {
+                                world: worker_world.clone(),
+                                preferences,
+                            };
+                            match save_project_file(&path, &proj) {
+                                Ok(()) => {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "project.litho".to_string());
+                                    let _ = resp_tx.send(WorkerResponse::TaskCompleted(format!(
+                                        "Saved {name}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = resp_tx
+                                        .send(WorkerResponse::TaskFailed(format!("Save failed: {e}")));
+                                }
+                            }
+                            repaint_ctx.request_repaint();
+                        }
+                        WorkerRequest::LoadProject { path } => match load_project_file(&path) {
+                            Ok(loaded) => {
+                                worker_world = loaded.world;
+                                let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                                let _ = resp_tx.send(WorkerResponse::ProjectLoaded {
+                                    world: make_ui_snapshot(&worker_world),
+                                    preferences: loaded.preferences,
+                                    mesh,
+                                });
+                                repaint_ctx.request_repaint();
+                            }
+                            Err(e) => {
+                                let _ = resp_tx
+                                    .send(WorkerResponse::TaskFailed(format!("Load failed: {e}")));
+                                repaint_ctx.request_repaint();
+                            }
+                        },
+                        WorkerRequest::ExportProjectionPng { path, config } => {
+                            match export_projection_png(&worker_world, &path, &config) {
+                                Ok(()) => {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "map.png".to_string());
+                                    let _ = resp_tx.send(WorkerResponse::TaskCompleted(format!(
+                                        "Exported {name} ({}x{})",
+                                        config.width, config.height
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = resp_tx.send(WorkerResponse::TaskFailed(format!(
+                                        "PNG export failed: {e}"
+                                    )));
+                                }
+                            }
+                            repaint_ctx.request_repaint();
+                        }
+                        WorkerRequest::ExportHeightmap {
+                            path,
+                            width,
+                            height,
+                        } => match export_heightmap_16bit_png(&worker_world, &path, width, height) {
+                            Ok(()) => {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "heightmap.png".to_string());
+                                let _ = resp_tx.send(WorkerResponse::TaskCompleted(format!(
+                                    "Exported 16-bit {name} ({width}x{height})"
+                                )));
+                                repaint_ctx.request_repaint();
+                            }
+                            Err(e) => {
+                                let _ = resp_tx.send(WorkerResponse::TaskFailed(format!(
+                                    "Heightmap failed: {e}"
+                                )));
+                                repaint_ctx.request_repaint();
+                            }
+                        },
+                        WorkerRequest::ExportXyzTiles { dir, config } => {
+                            let tx_prog = resp_tx.clone();
+                            let ctx_prog = repaint_ctx.clone();
+                            match export_xyz_tiles(&worker_world, &dir, &config, move |done, total| {
+                                if done == total || done % 4 == 0 {
+                                    let _ = tx_prog.send(WorkerResponse::StatusProgress(format!(
+                                        "Exporting XYZ tiles ({done}/{total})..."
+                                    )));
+                                    ctx_prog.request_repaint();
+                                }
+                            }) {
+                                Ok(total) => {
+                                    let _ = resp_tx.send(WorkerResponse::TaskCompleted(format!(
+                                        "Exported {total} XYZ tiles (z0..{})",
+                                        config.max_zoom
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = resp_tx.send(WorkerResponse::TaskFailed(format!(
+                                        "Tile export failed: {e}"
+                                    )));
+                                }
+                            }
                             repaint_ctx.request_repaint();
                         }
                     }
@@ -200,27 +612,42 @@ impl LithosphereApp {
             .expect("Failed to spawn lithosphere simulation worker thread");
 
         Self {
-            seed_input: world.seed.to_string(),
-            world,
+            seed_input: ui_world.seed.to_string(),
+            world: ui_world,
             dirty: DirtyStages::all_clean(),
             camera: GlobeCamera::default(),
             cursor_telemetry: None,
             theme: ThemeMode::Paper,
-            active_stage: ActiveStage::Tectonics,
+            active_stage: ActiveStage::StyleExport,
             inspector_open: true,
             show_layout_guides: false,
             show_graticule: true,
+            show_plate_boundaries: false,
+            show_rivers: true,
             show_borders: true,
             show_labels: true,
-            // Section 6.1: `Auto` is the default view mode (3D Globe <= 3.0, morph 3..5, Flat Mercator >= 5.0).
+            label_visibility: LabelVisibility::default(),
             view_mode: ViewMode::Auto,
             flat_projection: FlatProjection::WebMercator,
             visual_mode: VisualMode::GoogleMaps,
+            scientific_overlay: ScientificOverlay::TectonicPlates,
             country_label_mode: CountryLabelMode::LongFormal,
+            export_png_width: 2048,
+            export_heightmap_width: 2048,
+            export_tile_max_zoom: 3,
+            export_tile_size: 256,
+            status_toast: None,
             tectonics_playing: false,
-            plate_count_setting: 18,
-            continental_ratio_setting: 0.32,
-            dt_myr_setting: 5.0,
+            playback_speed: PlaybackSpeed::Half,
+            plate_count_setting: initial_config.plate_count,
+            continental_ratio_setting: initial_config.continental_ratio,
+            dt_myr_setting: initial_config.dt_myr,
+            brush_tool: PaintBrushTool::Navigate,
+            brush_radius_deg: 5.5,
+            brush_strength: 0.55,
+            flatten_target_m: 300.0,
+            last_paint_stamp: Instant::now(),
+            stroke_needs_surface_rebuild: false,
             moisture_setting: 1.0,
             erosion_setting: 0.45,
             sea_level_offset_m: 0.0,
@@ -230,10 +657,36 @@ impl LithosphereApp {
             worker_tx,
             worker_rx,
             worker_busy: false,
+            worker_status_label: "Simulating...".to_string(),
+            pending_gpu_mesh: None,
+            last_play_dispatch: Instant::now(),
+            target_is_srgb,
         }
     }
 
-    /// Switches between `Auto`, `Globe`, and `Flat` while syncing the camera focal point cleanly.
+    pub fn current_tectonic_config(&self) -> TectonicConfig {
+        TectonicConfig {
+            plate_count: self.plate_count_setting,
+            continental_ratio: self.continental_ratio_setting,
+            dt_myr: self.dt_myr_setting,
+        }
+    }
+
+    pub fn current_climate_config(&self) -> ClimateConfig {
+        ClimateConfig {
+            moisture_multiplier: self.moisture_setting,
+            sea_level_offset_m: self.sea_level_offset_m,
+        }
+    }
+
+    pub fn current_hydrology_config(&self) -> HydrologyConfig {
+        HydrologyConfig {
+            erosion_strength: self.erosion_setting,
+            sea_level_offset_m: self.sea_level_offset_m,
+            ..Default::default()
+        }
+    }
+
     pub fn set_view_mode(&mut self, next_mode: ViewMode) {
         if self.view_mode == next_mode {
             return;
@@ -248,12 +701,10 @@ impl LithosphereApp {
         }
     }
 
-    /// Switches the active live 2D flat projection (Mercator, Equirectangular, Robinson, Mollweide).
     pub fn set_flat_projection(&mut self, proj: FlatProjection) {
         if self.flat_projection == proj {
             return;
         }
-        // Preserve geographic center across projection switches when valid.
         let prev_geo = self.flat_projection.inverse(self.camera.flat_center);
         self.flat_projection = proj;
         if let Some((lat, lon)) = prev_geo {
@@ -264,34 +715,357 @@ impl LithosphereApp {
         self.camera.clamp_flat_for_projection(proj);
     }
 
-    /// Deterministically advances to a new seed and rebuilds the world on the worker thread.
     pub fn randomize_seed(&mut self) {
         let next = World::next_deterministic_seed(self.world.seed);
         self.seed_input = next.to_string();
+        self.tectonics_playing = false;
         self.dispatch_world_rebuild(next);
     }
 
-    /// Parses the user's seed text input (or hashes arbitrary text deterministically).
     pub fn apply_seed_from_input(&mut self) {
         let trimmed = self.seed_input.trim();
         let parsed = trimmed.parse::<u64>().unwrap_or_else(|_| fnv1a_hash(trimmed));
         self.seed_input = parsed.to_string();
+        self.tectonics_playing = false;
         self.dispatch_world_rebuild(parsed);
+    }
+
+    pub fn regenerate_current_seed(&mut self) {
+        self.tectonics_playing = false;
+        let seed = self.world.seed;
+        self.dispatch_world_rebuild(seed);
+    }
+
+    pub fn step_tectonics_once(&mut self, dt_myr: f32) {
+        if self.world.tectonics.frozen || self.worker_busy {
+            return;
+        }
+        self.dirty.mark_tectonics_dirty();
+        self.worker_busy = true;
+        self.worker_status_label = "Stepping tectonics...".to_string();
+        self.last_play_dispatch = Instant::now();
+        let _ = self.worker_tx.send(WorkerRequest::StepTectonics { dt_myr });
+    }
+
+    pub fn set_tectonics_frozen(&mut self, frozen: bool) {
+        // Level-7 high-res worlds stay frozen to keep interactive performance high.
+        if self.world.physical.level >= 7 && !frozen {
+            return;
+        }
+        self.world.tectonics.frozen = frozen;
+        if frozen {
+            self.tectonics_playing = false;
+            self.world.tectonics.status = WilsonStatus::Frozen;
+        } else {
+            self.world.tectonics.status = WilsonStatus::NnrActive;
+        }
+        let _ = self.worker_tx.send(WorkerRequest::SetFrozen(frozen));
+    }
+
+    /// Re-runs Climate & Two-Pass Hydrology (lakes, erosion, vector rivers) on the background thread.
+    pub fn rebuild_surface_climate_hydrology(&mut self) {
+        self.dirty.mark_overrides_dirty();
+        self.worker_busy = true;
+        self.worker_status_label = "Updating climate & rivers...".to_string();
+        let _ = self.worker_tx.send(WorkerRequest::RebuildSurface {
+            climate: self.current_climate_config(),
+            hydrology: self.current_hydrology_config(),
+        });
+    }
+
+    /// Clears user terrain paint deltas & cell locks and rebuilds climate/hydrology.
+    pub fn clear_terrain_overrides(&mut self) {
+        self.dirty.mark_overrides_dirty();
+        self.worker_busy = true;
+        self.worker_status_label = "Clearing overrides...".to_string();
+        let _ = self.worker_tx.send(WorkerRequest::ClearTerrainOverrides);
+    }
+
+    /// Subdivides the frozen Level-6 world to Level 7 (`163,842` vertices) on the worker thread.
+    pub fn subdivide_to_high_res(&mut self) {
+        if self.world.physical.level >= 7 || self.worker_busy {
+            return;
+        }
+        self.tectonics_playing = false;
+        self.worker_busy = true;
+        self.worker_status_label = "Subdividing to Level 7...".to_string();
+        let _ = self.worker_tx.send(WorkerRequest::SubdivideToHighRes);
+    }
+
+    /// Resets Tectonics sliders & playback preferences back to factory defaults.
+    pub fn reset_tectonic_settings_to_default(&mut self) {
+        let def = TectonicConfig::default();
+        let structural_changed = self.plate_count_setting != def.plate_count
+            || (self.continental_ratio_setting - def.continental_ratio).abs() > 1e-4;
+        self.plate_count_setting = def.plate_count;
+        self.continental_ratio_setting = def.continental_ratio;
+        self.dt_myr_setting = def.dt_myr;
+        self.playback_speed = PlaybackSpeed::Half;
+        self.show_plate_boundaries = false;
+        if structural_changed {
+            self.regenerate_current_seed();
+        }
+    }
+
+    /// Resets Climate, Hydrology & Brush sliders back to factory defaults and rebuilds surface.
+    pub fn reset_climate_hydrology_to_default(&mut self) {
+        let def_climate = ClimateConfig::default();
+        let def_hydro = HydrologyConfig::default();
+        let surface_changed = (self.moisture_setting - def_climate.moisture_multiplier).abs() > 1e-4
+            || (self.erosion_setting - def_hydro.erosion_strength).abs() > 1e-4
+            || (self.sea_level_offset_m - def_hydro.sea_level_offset_m).abs() > 1e-3;
+        self.moisture_setting = def_climate.moisture_multiplier;
+        self.erosion_setting = def_hydro.erosion_strength;
+        self.sea_level_offset_m = def_hydro.sea_level_offset_m;
+        self.show_rivers = true;
+        self.brush_radius_deg = 5.5;
+        self.brush_strength = 0.55;
+        if surface_changed {
+            self.rebuild_surface_climate_hydrology();
+        }
+    }
+
+    /// Resets visual style, projection, labels, guides, and theme settings back to defaults.
+    pub fn reset_style_settings_to_default(&mut self, ctx: &egui::Context) {
+        self.set_view_mode(ViewMode::Auto);
+        self.set_flat_projection(FlatProjection::WebMercator);
+        self.visual_mode = VisualMode::GoogleMaps;
+        self.scientific_overlay = ScientificOverlay::TectonicPlates;
+        self.country_label_mode = CountryLabelMode::LongFormal;
+        self.theme = ThemeMode::Paper;
+        ui::apply_theme(ctx, self.theme);
+        self.show_rivers = true;
+        self.show_graticule = true;
+        self.show_labels = true;
+        self.label_visibility = LabelVisibility::default();
+        self.show_plate_boundaries = false;
+        self.show_layout_guides = false;
+    }
+
+    pub fn current_project_preferences(&self) -> ProjectPreferences {
+        ProjectPreferences {
+            center_lat: self.camera.center_lat,
+            center_lon: self.camera.center_lon,
+            zoom: self.camera.zoom,
+            flat_center: [self.camera.flat_center.x, self.camera.flat_center.y],
+            flat_zoom: self.camera.zoom,
+            view_mode_id: match self.view_mode {
+                ViewMode::Auto => 0,
+                ViewMode::Globe => 1,
+                ViewMode::Flat => 2,
+            },
+            flat_projection: self.flat_projection,
+            visual_mode_id: self.visual_mode.shader_id() as u8,
+            scientific_overlay_id: self.scientific_overlay.shader_id() as u8,
+            dark_mode: self.theme == ThemeMode::BlueprintDark,
+            show_rivers: self.show_rivers,
+            show_graticule: self.show_graticule,
+            show_labels: self.show_labels,
+            show_plate_boundaries: self.show_plate_boundaries,
+            show_layout_guides: self.show_layout_guides,
+            tectonic_config: self.current_tectonic_config(),
+        }
+    }
+
+    /// Opens native save dialog and writes the active world + preferences to `.litho`.
+    pub fn save_project_dialog(&mut self) {
+        if self.worker_busy {
+            return;
+        }
+        let default_name = format!("lithosphere_{}.litho", self.world.seed);
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Lithosphere Project", &["litho"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            self.worker_busy = true;
+            self.worker_status_label = "Saving .litho...".to_string();
+            let _ = self.worker_tx.send(WorkerRequest::SaveProject {
+                path,
+                preferences: self.current_project_preferences(),
+            });
+        }
+    }
+
+    /// Opens native file dialog and loads a `.litho` project file on the worker thread.
+    pub fn load_project_dialog(&mut self) {
+        if self.worker_busy {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Lithosphere Project", &["litho"])
+            .pick_file()
+        {
+            self.tectonics_playing = false;
+            self.worker_busy = true;
+            self.worker_status_label = "Loading .litho...".to_string();
+            let _ = self.worker_tx.send(WorkerRequest::LoadProject { path });
+        }
+    }
+
+    /// Opens native save dialog and exports a 2D projected PNG in the active visual style.
+    pub fn export_projection_png_dialog(&mut self) {
+        if self.worker_busy {
+            return;
+        }
+        let width = self.export_png_width;
+        let height = if self.flat_projection == FlatProjection::WebMercator {
+            width
+        } else {
+            (width / 2).max(256)
+        };
+        let default_name = format!("lithosphere_{}_map.png", self.world.seed);
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG Image", &["png"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            self.worker_busy = true;
+            self.worker_status_label = format!("Exporting {width}x{height} PNG...");
+            let config = ProjectionExportConfig {
+                projection: self.flat_projection,
+                style: self.visual_mode.to_export_style(self.scientific_overlay),
+                width,
+                height,
+                include_rivers: self.show_rivers,
+                show_plate_boundaries: self.show_plate_boundaries,
+                dark_background: self.theme == ThemeMode::BlueprintDark,
+            };
+            let _ = self
+                .worker_tx
+                .send(WorkerRequest::ExportProjectionPng { path, config });
+        }
+    }
+
+    /// Opens native save dialog and exports a 16-bit grayscale equirectangular heightmap PNG.
+    pub fn export_heightmap_dialog(&mut self) {
+        if self.worker_busy {
+            return;
+        }
+        let width = self.export_heightmap_width;
+        let height = (width / 2).max(256);
+        let default_name = format!("lithosphere_{}_heightmap_16bit.png", self.world.seed);
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("16-bit PNG Heightmap", &["png"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            self.worker_busy = true;
+            self.worker_status_label = format!("Exporting 16-bit {width}x{height}...");
+            let _ = self.worker_tx.send(WorkerRequest::ExportHeightmap {
+                path,
+                width,
+                height,
+            });
+        }
+    }
+
+    /// Opens native folder picker and exports Web Mercator (`EPSG:3857`) XYZ slippy tiles.
+    pub fn export_xyz_tiles_dialog(&mut self) {
+        if self.worker_busy {
+            return;
+        }
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Select Output Folder for EPSG:3857 XYZ Tiles")
+            .pick_folder()
+        {
+            self.worker_busy = true;
+            self.worker_status_label = "Exporting XYZ tiles...".to_string();
+            let config = XyzTileExportConfig {
+                style: self.visual_mode.to_export_style(self.scientific_overlay),
+                min_zoom: 0,
+                max_zoom: self.export_tile_max_zoom,
+                tile_size: self.export_tile_size,
+                include_rivers: self.show_rivers,
+                show_plate_boundaries: self.show_plate_boundaries,
+            };
+            let _ = self
+                .worker_tx
+                .send(WorkerRequest::ExportXyzTiles { dir, config });
+        }
     }
 
     fn dispatch_world_rebuild(&mut self, seed: u64) {
         self.dirty.mark_tectonics_dirty();
         self.worker_busy = true;
-        let _ = self.worker_tx.send(WorkerRequest::RebuildWorld { seed });
+        self.worker_status_label = "Generating world...".to_string();
+        let _ = self.worker_tx.send(WorkerRequest::RebuildWorld {
+            seed,
+            config: self.current_tectonic_config(),
+            climate: self.current_climate_config(),
+            hydrology: self.current_hydrology_config(),
+        });
     }
 
-    fn poll_worker(&mut self) {
+    fn poll_worker(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.worker_rx.try_recv() {
             match msg {
-                WorkerResponse::WorldReady(world) => {
+                WorkerResponse::WorldUpdated { world, mesh } => {
                     self.world = *world;
+                    self.pending_gpu_mesh = Some(mesh);
                     self.dirty = DirtyStages::all_clean();
                     self.worker_busy = false;
+                }
+                WorkerResponse::ProjectLoaded {
+                    world,
+                    preferences,
+                    mesh,
+                } => {
+                    self.world = *world;
+                    self.seed_input = self.world.seed.to_string();
+                    self.moisture_setting = self.world.climate_config.moisture_multiplier;
+                    self.erosion_setting = self.world.hydrology_config.erosion_strength;
+                    self.sea_level_offset_m = self.world.hydrology_config.sea_level_offset_m;
+                    self.plate_count_setting = preferences.tectonic_config.plate_count;
+                    self.continental_ratio_setting = preferences.tectonic_config.continental_ratio;
+                    self.dt_myr_setting = preferences.tectonic_config.dt_myr;
+                    self.camera.center_lat = preferences.center_lat;
+                    self.camera.target_lat = preferences.center_lat;
+                    self.camera.center_lon = preferences.center_lon;
+                    self.camera.target_lon = preferences.center_lon;
+                    self.camera.zoom = preferences.zoom;
+                    self.camera.target_zoom = preferences.zoom;
+                    self.camera.flat_center = glam::Vec2::from_array(preferences.flat_center);
+                    self.camera.target_flat_center = self.camera.flat_center;
+                    self.view_mode = match preferences.view_mode_id {
+                        1 => ViewMode::Globe,
+                        2 => ViewMode::Flat,
+                        _ => ViewMode::Auto,
+                    };
+                    self.flat_projection = preferences.flat_projection;
+                    self.visual_mode = VisualMode::from_id(preferences.visual_mode_id);
+                    self.scientific_overlay =
+                        ScientificOverlay::from_id(preferences.scientific_overlay_id);
+                    self.theme = if preferences.dark_mode {
+                        ThemeMode::BlueprintDark
+                    } else {
+                        ThemeMode::Paper
+                    };
+                    ui::apply_theme(ctx, self.theme);
+                    self.show_rivers = preferences.show_rivers;
+                    self.show_graticule = preferences.show_graticule;
+                    self.show_labels = preferences.show_labels;
+                    self.show_plate_boundaries = preferences.show_plate_boundaries;
+                    self.show_layout_guides = preferences.show_layout_guides;
+                    self.pending_gpu_mesh = Some(mesh);
+                    self.dirty = DirtyStages::all_clean();
+                    self.worker_busy = false;
+                    self.status_toast = Some((
+                        format!("Loaded project (seed {})", self.world.seed),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                WorkerResponse::StatusProgress(label) => {
+                    self.worker_status_label = label;
+                }
+                WorkerResponse::TaskCompleted(msg) => {
+                    self.worker_busy = false;
+                    self.status_toast = Some((msg, false, Instant::now()));
+                }
+                WorkerResponse::TaskFailed(err) => {
+                    self.worker_busy = false;
+                    self.status_toast = Some((err, true, Instant::now()));
                 }
             }
         }
@@ -306,9 +1080,25 @@ impl eframe::App for LithosphereApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_worker();
-
         let ctx = ui.ctx().clone();
+        self.poll_worker(&ctx);
+
+        // Escape key always returns smoothly from any paint brush back to Navigate mode.
+        if self.brush_tool.is_paint_mode() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.brush_tool = PaintBrushTool::Navigate;
+        }
+
+        // Drive continuous live tectonics playback cleanly on the background worker thread.
+        if self.tectonics_playing && !self.world.tectonics.frozen {
+            if !self.worker_busy
+                && self.last_play_dispatch.elapsed().as_millis()
+                    >= self.playback_speed.tick_interval_ms()
+            {
+                self.step_tectonics_once(self.dt_myr_setting);
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
         let palette = ThemePalette::for_mode(self.theme);
 
         // 1. Left Stage Rail (48px fixed).
@@ -317,7 +1107,7 @@ impl eframe::App for LithosphereApp {
         // 2. Collapsible Stage Inspector (276px).
         ui::show_inspector(ui, self, palette);
 
-        // 3. Central 3D Globe / 2D Flat Viewport (takes ~85% of window area).
+        // 3. Central 3D Globe / 2D Flat Viewport.
         let mut viewport_rect = egui::Rect::NOTHING;
 
         egui::CentralPanel::default()
@@ -326,55 +1116,18 @@ impl eframe::App for LithosphereApp {
                 viewport_rect = ui.available_rect_before_wrap();
                 let response = ui.allocate_rect(viewport_rect, Sense::click_and_drag());
 
-                // Optional drafting dot-grid backdrop behind the globe/map when Layout Guides are on.
                 if self.show_layout_guides {
                     paint_drafting_backdrop(ui.painter(), viewport_rect, palette);
                 }
 
                 let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
+                let paint_active = self.brush_tool.is_paint_mode();
 
-                // Smooth orbit/pan drag & double-click camera reset.
-                if response.drag_started_by(PointerButton::Primary) {
-                    self.camera.cancel_inertia();
-                }
-                let is_dragging = response.dragged_by(PointerButton::Primary);
-                if is_dragging {
-                    let delta = response.drag_delta();
-                    self.camera.drag(
-                        (delta.x, delta.y),
-                        (viewport_rect.width(), viewport_rect.height()),
-                        dt,
-                        self.view_mode,
-                        self.flat_projection,
-                    );
-                }
-                if response.double_clicked_by(PointerButton::Primary) {
-                    self.camera.reset_for_mode(self.view_mode);
-                }
-
-                // Smooth scroll wheel / trackpad pinch zoom when hovering the viewport.
-                if response.hovered() {
-                    let (scroll_y, pinch) =
-                        ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-                    if scroll_y.abs() > 0.01 {
-                        self.camera.zoom_by(scroll_y * 0.0055);
-                    }
-                    if (pinch - 1.0).abs() > 1e-4 {
-                        self.camera.zoom_by((pinch - 1.0) * 2.5);
-                    }
-                }
-
-                // Advance smooth inertia and request continuous repaint only while moving.
-                let camera_moving =
-                    self.camera
-                        .update(dt, is_dragging, self.view_mode, self.flat_projection);
-                if camera_moving || self.worker_busy {
-                    ctx.request_repaint();
-                }
-
-                // Cursor raycast / 2D inverse projection telemetry (ignores HUD pill areas).
-                self.cursor_telemetry = if response.hovered() {
-                    ctx.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                // Update cursor raycast telemetry first so painting has the exact hit surface point.
+                let pointer_pos = ctx
+                    .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+                self.cursor_telemetry = if response.hovered() || response.dragged() {
+                    pointer_pos.and_then(|pos| {
                         raycast_viewport(
                             &self.camera,
                             self.view_mode,
@@ -388,13 +1141,106 @@ impl eframe::App for LithosphereApp {
                     None
                 };
 
-                // Build unified Phase 2 shader uniforms for 3D Globe, Auto morph, or Flat 2D.
+                // Camera navigation:
+                // - In Navigate mode: Primary (Left) drag or Right/Middle drag orbits/pans.
+                // - In Paint mode: Primary (Left) drag paints; Right/Middle drag orbits/pans!
+                let camera_drag_btn = if paint_active {
+                    response.dragged_by(PointerButton::Secondary)
+                        || response.dragged_by(PointerButton::Middle)
+                } else {
+                    response.dragged_by(PointerButton::Primary)
+                        || response.dragged_by(PointerButton::Secondary)
+                        || response.dragged_by(PointerButton::Middle)
+                };
+
+                if (!paint_active && response.drag_started_by(PointerButton::Primary))
+                    || response.drag_started_by(PointerButton::Secondary)
+                    || response.drag_started_by(PointerButton::Middle)
+                {
+                    self.camera.cancel_inertia();
+                }
+
+                if camera_drag_btn {
+                    let delta = response.drag_delta();
+                    self.camera.drag(
+                        (delta.x, delta.y),
+                        (viewport_rect.width(), viewport_rect.height()),
+                        dt,
+                        self.view_mode,
+                        self.flat_projection,
+                    );
+                }
+
+                if !paint_active && response.double_clicked_by(PointerButton::Primary) {
+                    self.camera.reset_for_mode(self.view_mode);
+                }
+
+                // Interactive Hybrid Paint Brush strokes (3D Globe & 2D Flat projections!).
+                if paint_active {
+                    let started = response.drag_started_by(PointerButton::Primary)
+                        || response.clicked_by(PointerButton::Primary);
+                    let dragging = response.dragged_by(PointerButton::Primary);
+
+                    if started && let Some(hit) = self.cursor_telemetry {
+                        self.flatten_target_m = hit.elevation_m;
+                    }
+
+                    if (started || dragging)
+                        && let Some(hit) = self.cursor_telemetry
+                        && (started || self.last_paint_stamp.elapsed().as_millis() >= 45)
+                        && !self.worker_busy
+                    {
+                        self.tectonics_playing = false;
+                        self.last_paint_stamp = Instant::now();
+                        self.stroke_needs_surface_rebuild = true;
+                        self.worker_busy = true;
+                        self.worker_status_label = "Sculpting...".to_string();
+                        let _ = self.worker_tx.send(WorkerRequest::PaintStamp {
+                            center: hit.surface_pos,
+                            tool: self.brush_tool,
+                            radius_rad: self.brush_radius_deg.to_radians(),
+                            strength: self.brush_strength,
+                            flatten_target_m: self.flatten_target_m,
+                        });
+                    }
+
+                    // Once the user releases a paint stroke, re-run Climate + Two-Pass Hydrology
+                    // so rain shadows, lakes, and vector rivers adapt automatically!
+                    if (response.drag_stopped_by(PointerButton::Primary)
+                        || response.clicked_by(PointerButton::Primary))
+                        && self.stroke_needs_surface_rebuild
+                    {
+                        self.stroke_needs_surface_rebuild = false;
+                        self.rebuild_surface_climate_hydrology();
+                    }
+                }
+
+                if response.hovered() {
+                    let (scroll_y, pinch) =
+                        ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                    if scroll_y.abs() > 0.01 {
+                        self.camera.zoom_by(scroll_y * 0.0055);
+                    }
+                    if (pinch - 1.0).abs() > 1e-4 {
+                        self.camera.zoom_by((pinch - 1.0) * 2.5);
+                    }
+                }
+
+                let camera_moving =
+                    self.camera
+                        .update(dt, camera_drag_btn, self.view_mode, self.flat_projection);
+                if camera_moving || self.worker_busy {
+                    ctx.request_repaint();
+                }
+
+                // Build unified Phase 4 shader uniforms (shared by planet.wgsl & lines.wgsl).
                 let aspect = (viewport_rect.width() / viewport_rect.height().max(1.0)).max(0.05);
                 let view_proj = self.camera.view_proj_matrix(aspect);
                 let eye = self.camera.eye_pos();
                 let morph_t = self.camera.morph_t(self.view_mode);
                 let morph_frame = self.camera.morph_tangent_frame();
                 let flat_extents = self.camera.flat_half_extents(aspect, self.flat_projection);
+                let ppp = ctx.pixels_per_point();
 
                 let (hover_pos_active, hover_flat_xy) = if let Some(hit) = self.cursor_telemetry {
                     (
@@ -445,21 +1291,57 @@ impl eframe::App for LithosphereApp {
                         hover_flat_xy[0],
                         hover_flat_xy[1],
                     ],
+                    visual_params: [
+                        self.visual_mode.shader_id() as f32,
+                        self.sea_level_offset_m,
+                        if self.show_plate_boundaries { 1.0 } else { 0.0 },
+                        if self.target_is_srgb { 1.0 } else { 0.0 },
+                    ],
+                    brush_viewport: [
+                        if paint_active {
+                            self.brush_radius_deg.to_radians()
+                        } else {
+                            0.0
+                        },
+                        self.scientific_overlay.shader_id() as f32,
+                        (viewport_rect.width() * ppp).max(1.0),
+                        (viewport_rect.height() * ppp).max(1.0),
+                    ],
                 };
 
-                ui.painter()
-                    .add(PlanetPaintCallback { uniforms }.into_paint_callback(viewport_rect));
+                let mesh_update = self.pending_gpu_mesh.take();
+                ui.painter().add(
+                    PlanetPaintCallback {
+                        uniforms,
+                        mesh_update,
+                        show_rivers: self.show_rivers,
+                    }
+                    .into_paint_callback(viewport_rect),
+                );
+
+                // Phase 5: Foreground collision-culled screen-space vector labels.
+                if self.show_labels {
+                    labels::paint_viewport_labels(
+                        ui,
+                        viewport_rect,
+                        &self.world.labels,
+                        self.label_visibility,
+                        &self.camera,
+                        self.view_mode,
+                        self.flat_projection,
+                        self.visual_mode,
+                        self.theme,
+                    );
+                }
             });
 
-        // 4. Responsive Zero-Overlap Floating HUD (anchored inside viewport_rect).
+        // 4. Responsive Zero-Overlap Floating HUD.
         if viewport_rect.width() > 64.0 && viewport_rect.height() > 64.0 {
             ui::show_viewport_hud(&ctx, viewport_rect, self, palette);
         }
     }
 }
 
-/// Paints a subtle cartographic drafting dot grid onto the viewport background
-/// when `Layout Guides` is toggled on.
 fn paint_drafting_backdrop(painter: &egui::Painter, rect: egui::Rect, palette: ThemePalette) {
     let step = 28.0;
     let dot_color = if palette.is_dark {
@@ -483,7 +1365,6 @@ fn paint_drafting_backdrop(painter: &egui::Painter, rect: egui::Rect, palette: T
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash for non-numeric world seed strings.
 fn fnv1a_hash(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
