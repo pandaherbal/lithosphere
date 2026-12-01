@@ -1,0 +1,12 @@
+[package]
+name = "lithosphere-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+glam = { version = "0.34", features = ["serde"] }
+rayon = "1.12"
+rand = "0.10"
+rand_chacha = "0.10"
+serde = { version = "1.0", features = ["derive"] }

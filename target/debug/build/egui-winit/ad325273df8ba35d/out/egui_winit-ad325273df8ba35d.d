@@ -1,0 +1,11 @@
+D:\Projects\lithosphere\target\debug\build\egui-winit/ad325273df8ba35d\out\egui_winit-ad325273df8ba35d.d: D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\lib.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\clipboard.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\dropped_file.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\safe_area.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\window_settings.rs
+
+D:\Projects\lithosphere\target\debug\build\egui-winit/ad325273df8ba35d\out\libegui_winit-ad325273df8ba35d.rlib: D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\lib.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\clipboard.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\dropped_file.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\safe_area.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\window_settings.rs
+
+D:\Projects\lithosphere\target\debug\build\egui-winit/ad325273df8ba35d\out\libegui_winit-ad325273df8ba35d.rmeta: D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\lib.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\clipboard.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\dropped_file.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\safe_area.rs D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\window_settings.rs
+
+D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\lib.rs:
+D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\clipboard.rs:
+D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\dropped_file.rs:
+D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\safe_area.rs:
+D:\Rust\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-winit-0.37.0\src\window_settings.rs:

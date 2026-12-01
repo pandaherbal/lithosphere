@@ -1,0 +1,12 @@
+[package]
+name = "lithosphere-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+lithosphere-core = { path = "../lithosphere-core" }
+eframe = { version = "0.37", features = ["wgpu"] }
+glam = "0.34"
+bytemuck = { version = "1.25", features = ["derive"] }
+crossbeam-channel = "0.5"

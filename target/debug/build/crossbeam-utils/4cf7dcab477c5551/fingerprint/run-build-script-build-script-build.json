@@ -1,0 +1,1 @@
+{"rustc":16385448910752380894,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[11050506297539643678,"build_script_build",false,9975407543911729595]],"local":[{"RerunIfChanged":{"output":"debug\\build\\crossbeam-utils/4cf7dcab477c5551\\run\\stdout","paths":["no_atomic.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}
