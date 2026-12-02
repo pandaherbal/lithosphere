@@ -219,18 +219,18 @@ fn topo_bathymetry(elev_m: f32) -> vec3<f32> {
 
 // Layered freshwater/inland-sea lake depth bathymetry matching Topographic Atlas contour aesthetics.
 fn topo_lake_bathymetry(depth_m: f32) -> vec3<f32> {
-    let shallow = srgb(0.68, 0.86, 0.93);
-    let mid     = srgb(0.42, 0.69, 0.86);
-    let deep    = srgb(0.23, 0.48, 0.72);
+    let shallow = srgb(0.70, 0.87, 0.94);
+    let mid     = srgb(0.44, 0.70, 0.87);
+    let deep    = srgb(0.24, 0.49, 0.73);
     let abyss   = srgb(0.14, 0.32, 0.56);
 
-    var col = mix(shallow, mid, smoothstep(20.0, 220.0, depth_m));
-    col = mix(col, deep, smoothstep(200.0, 900.0, depth_m));
-    col = mix(col, abyss, smoothstep(850.0, 3200.0, depth_m));
+    var col = mix(shallow, mid, smoothstep(5.0, 140.0, depth_m));
+    col = mix(col, deep, smoothstep(120.0, 580.0, depth_m));
+    col = mix(col, abyss, smoothstep(540.0, 2100.0, depth_m));
 
-    // Crisp concentric lake depth contours every 200 m (mirrors ocean bathymetry rings).
-    let band = fract(depth_m / 200.0);
-    let contour = 1.0 - smoothstep(0.0, max(fwidth(depth_m / 200.0) * 1.4, 0.02), min(band, 1.0 - band));
+    // Crisp concentric lake depth contours every 120 m (mirrors ocean & inland-sea bathymetry rings).
+    let band = fract(depth_m / 120.0);
+    let contour = 1.0 - smoothstep(0.0, max(fwidth(depth_m / 120.0) * 1.4, 0.02), min(band, 1.0 - band));
     col = mix(col, abyss * 0.85, contour * 0.16);
     return col;
 }
@@ -251,26 +251,111 @@ fn topo_hypsometry(elev_m: f32) -> vec3<f32> {
     return col;
 }
 
-// Natural daylight satellite albedo for each of the 15 Köppen-Geiger climate zones.
-fn satellite_biome_albedo(biome_id: u32) -> vec3<f32> {
-    switch biome_id {
-        case 1u:  { return srgb(0.14, 0.36, 0.14); } // Af  Tropical Rainforest
-        case 2u:  { return srgb(0.20, 0.42, 0.18); } // Am  Tropical Monsoon
-        case 3u:  { return srgb(0.45, 0.54, 0.26); } // Aw  Tropical Savanna
-        case 4u:  { return srgb(0.79, 0.69, 0.50); } // BWh Hot Desert
-        case 5u:  { return srgb(0.68, 0.63, 0.51); } // BWk Cold Desert
-        case 6u:  { return srgb(0.66, 0.59, 0.39); } // BSh Hot Steppe
-        case 7u:  { return srgb(0.58, 0.56, 0.40); } // BSk Cold Steppe
-        case 8u:  { return srgb(0.48, 0.54, 0.31); } // Csa Mediterranean
-        case 9u:  { return srgb(0.26, 0.46, 0.22); } // Cfa Humid Subtropical
-        case 10u: { return srgb(0.28, 0.47, 0.25); } // Cfb Oceanic Temperate
-        case 11u: { return srgb(0.32, 0.48, 0.25); } // Dfa Humid Continental
-        case 12u: { return srgb(0.27, 0.43, 0.24); } // Dfb Warm Continental
-        case 13u: { return srgb(0.22, 0.35, 0.23); } // Dfc Subarctic Taiga
-        case 14u: { return srgb(0.50, 0.52, 0.42); } // ET  Tundra
-        case 15u: { return srgb(0.93, 0.96, 0.99); } // EF  Ice Cap
-        default:  { return srgb(0.26, 0.45, 0.24); }
-    }
+// Seamless, artifact-free 3D value noise & fBm on the unit sphere for photographic satellite micro-detail.
+fn hash31(p_in: vec3<f32>) -> f32 {
+    var p = fract(p_in * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+
+fn sat_noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    let n000 = hash31(i + vec3<f32>(0.0, 0.0, 0.0));
+    let n100 = hash31(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = hash31(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = hash31(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = hash31(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = hash31(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = hash31(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = hash31(i + vec3<f32>(1.0, 1.0, 1.0));
+
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    let nxy0 = mix(nx00, nx10, u.y);
+    let nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z) * 2.0 - 1.0;
+}
+
+fn sat_fbm3(p: vec3<f32>) -> f32 {
+    let a = sat_noise3(p);
+    let b = sat_noise3(p * 2.13 + vec3<f32>(7.1, 13.7, 5.3));
+    let c = sat_noise3(p * 4.41 + vec3<f32>(19.3, 3.9, 11.7));
+    return a * 0.55 + b * 0.30 + c * 0.15;
+}
+
+// Smooth, continuous physical Earth-like Satellite land albedo (zero discrete integer biome steps!).
+fn satellite_land_albedo(
+    n: vec3<f32>,
+    lat_deg: f32,
+    elev: f32,
+    temp_c: f32,
+    rain_mm: f32,
+    slope_norm: f32,
+) -> vec3<f32> {
+    let detail = sat_fbm3(n * 22.0);
+    let micro = sat_fbm3(n * 68.0);
+    let abs_lat = abs(lat_deg);
+
+    // Continuous Köppen moisture sufficiency ratio (eliminates hard biome boundaries & fake rings).
+    let aridity_ref = max(20.0 * max(temp_c, 0.0) + 280.0, 260.0);
+    let moist = (rain_mm + detail * 95.0 + micro * 35.0) / aridity_ref;
+    let warmth = smoothstep(5.0, 23.0, temp_c);
+
+    // 1. Arid desert -> semi-arid steppe/savanna -> lush temperate deciduous forest -> rainforest.
+    let hot_desert = mix(srgb(0.81, 0.72, 0.52), srgb(0.74, 0.61, 0.43), 0.5 + 0.45 * detail);
+    let cool_desert = mix(srgb(0.71, 0.66, 0.53), srgb(0.64, 0.58, 0.46), 0.5 + 0.45 * detail);
+    let desert_col = mix(cool_desert, hot_desert, warmth);
+
+    let steppe_col = mix(srgb(0.57, 0.60, 0.38), srgb(0.64, 0.61, 0.35), warmth)
+        * (0.95 + 0.09 * micro);
+
+    // Sunlit Western/Central Europe temperate deciduous broadleaf forest & fertile meadows.
+    let temp_forest = mix(srgb(0.30, 0.49, 0.21), srgb(0.46, 0.58, 0.27), 0.48 + 0.42 * detail)
+        * (0.94 + 0.10 * micro);
+    let rainforest = mix(srgb(0.14, 0.36, 0.15), srgb(0.20, 0.42, 0.18), 0.5 + 0.40 * detail)
+        * (0.95 + 0.09 * micro);
+
+    var veg = mix(desert_col, steppe_col, smoothstep(0.45, 0.92, moist));
+    veg = mix(veg, temp_forest, smoothstep(0.88, 1.48, moist));
+    let tropical_weight = smoothstep(1.55, 2.35, moist) * smoothstep(15.0, 22.0, temp_c);
+    veg = mix(veg, rainforest, tropical_weight);
+
+    // 2. Cold high-latitude zones: Boreal Taiga -> Mossy Tundra -> Polar Ice Cap.
+    let taiga_col = mix(srgb(0.21, 0.36, 0.22), srgb(0.28, 0.41, 0.25), 0.5 + 0.4 * detail);
+    let tundra_col = mix(srgb(0.48, 0.50, 0.39), srgb(0.55, 0.53, 0.44), 0.5 + 0.4 * detail);
+    let snow_col = srgb(0.92, 0.95, 0.98);
+
+    let taiga_t = smoothstep(6.0, -0.5, temp_c + detail * 1.2) * smoothstep(0.55, 1.05, moist);
+    veg = mix(veg, taiga_col, taiga_t * 0.85);
+
+    let tundra_t = smoothstep(-0.8, -6.8, temp_c + detail * 1.4);
+    veg = mix(veg, tundra_col, tundra_t * 0.88);
+
+    // 3. Natural weathered mountain ridges, alpine rock, and crisp crest-hugging snowlines.
+    let upland_brown = mix(srgb(0.58, 0.50, 0.38), srgb(0.48, 0.42, 0.35), 0.5 + 0.45 * micro);
+    let alpine_rock = mix(srgb(0.47, 0.43, 0.38), srgb(0.37, 0.35, 0.33), 0.5 + 0.45 * detail);
+
+    let hill_rock = smoothstep(1250.0, 2850.0, elev + detail * 280.0);
+    let steep_rock = smoothstep(0.25, 0.88, slope_norm) * smoothstep(550.0, 1550.0, elev);
+    let rock_blend = clamp(max(hill_rock * 0.88, steep_rock * 0.82), 0.0, 1.0);
+    let rock_col = mix(upland_brown, alpine_rock, smoothstep(2300.0, 4200.0, elev + micro * 220.0));
+    var col = mix(veg, rock_col, rock_blend);
+
+    // Latitude-aware alpine snowline + polar ice cap (steep sheer cliffs shed snow cleanly).
+    let snowline_m = mix(4650.0, 2100.0, smoothstep(22.0, 68.0, abs_lat))
+        + detail * 320.0
+        + micro * 150.0;
+    let cliff_shed = 1.0 - smoothstep(0.70, 1.40, slope_norm) * 0.45;
+    let alpine_snow = smoothstep(snowline_m, snowline_m + 1050.0, elev) * cliff_shed;
+    let polar_ice = smoothstep(-7.2, -13.5, temp_c + detail * 1.6)
+        * smoothstep(58.0, 72.0, abs_lat + detail * 3.0);
+    col = mix(col, snow_col, clamp(max(alpine_snow, polar_ice), 0.0, 0.94));
+    return col;
 }
 
 // Canonical textbook Köppen-Geiger climate classification map colors.
@@ -454,33 +539,44 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let shore_line = max(coast_stroke, lake_shore * land_mask);
         color = mix(color, paper_ink, shore_line * 0.78);
     } else if (visual_mode == 2u) {
-        // Mode 2: Earth-like Satellite (driven by real Köppen biomes, rainfall, lakes & polar ice)
-        let sat_deep  = srgb(0.08, 0.21, 0.42);
-        let sat_mid_o = srgb(0.12, 0.31, 0.54);
-        let sat_shelf = srgb(0.20, 0.49, 0.67);
-        var sat_ocean = mix(sat_deep, sat_mid_o, smoothstep(-6500.0, -2400.0, elev));
-        sat_ocean = mix(sat_ocean, sat_shelf, smoothstep(-2200.0, -40.0, elev));
+        // Mode 2: Earth-like Satellite (continuous physical climate/relief + seamless 3D fBm detail)
+        let sea_tex = sat_fbm3(n * 18.0);
+        let sat_abyss = srgb(0.05, 0.14, 0.34);
+        let sat_deep  = srgb(0.08, 0.23, 0.47);
+        let sat_mid_o = srgb(0.14, 0.37, 0.61);
+        let sat_shelf = srgb(0.31, 0.63, 0.78);
+        let sat_shoal = srgb(0.45, 0.76, 0.85);
 
-        let biome_col = satellite_biome_albedo(biome_id);
-        let rock_col = srgb(0.54, 0.48, 0.41);
-        let snow_col = srgb(0.93, 0.96, 0.99);
+        var sat_ocean = mix(sat_abyss, sat_deep, smoothstep(-6800.0, -3000.0, elev));
+        sat_ocean = mix(sat_ocean, sat_mid_o, smoothstep(-2900.0, -950.0, elev));
+        sat_ocean = mix(sat_ocean, sat_shelf, smoothstep(-950.0, -190.0, elev));
+        sat_ocean = mix(sat_ocean, sat_shoal, smoothstep(-200.0, -15.0, elev));
+        let sea_hill = compute_hillshade(in.slope_en, 0.55);
+        sat_ocean = sat_ocean * mix(0.92, 1.07, (sea_hill - 0.68) / 0.52) * (0.97 + 0.05 * sea_tex);
 
-        var sat_land = mix(biome_col, rock_col, smoothstep(2200.0, 3800.0, elev));
-        sat_land = mix(sat_land, snow_col, smoothstep(3900.0, 5600.0, elev));
+        let slope_norm = length(in.slope_en) / 42000.0;
+        let sat_land = satellite_land_albedo(n, lat_deg, elev, temp_c, rain_mm, slope_norm);
 
-        // Smooth snowline for freezing temperatures & polar ice caps.
-        let cold_snow = smoothstep(-2.0, -10.0, temp_c);
-        sat_land = mix(sat_land, snow_col, cold_snow * 0.82);
+        // Add subtle procedural micro-relief normal perturbation on hills & mountains for crisp detail.
+        let micro_amp = smoothstep(250.0, 2200.0, elev) * 5800.0;
+        let micro_slope = vec2<f32>(
+            sat_fbm3(n * 82.0),
+            sat_fbm3(n * 82.0 + vec3<f32>(17.3, 9.1, 23.7)),
+        ) * micro_amp;
+        let hill = compute_hillshade(in.slope_en + micro_slope, 1.38);
 
-        let hill = compute_hillshade(in.slope_en, 1.30);
         color = mix(sat_ocean, sat_land * hill, land_mask);
-        let sat_lake = mix(srgb(0.20, 0.48, 0.66), srgb(0.09, 0.25, 0.46), smoothstep(40.0, 1200.0, lake_depth));
+        let sat_lake = mix(
+            srgb(0.32, 0.63, 0.77),
+            srgb(0.11, 0.28, 0.50),
+            smoothstep(15.0, 680.0, lake_depth),
+        );
         color = mix(color, sat_lake, lake_mask * land_mask);
 
         let cam_dir = normalize(u.camera_pos_zoom.xyz);
         let half_v = normalize(cam_dir + view_dir);
         let spec = pow(clamp(dot(n, half_v), 0.0, 1.0), 32.0) * (1.0 - land_mask) * (1.0 - morph_t);
-        color += vec3<f32>(0.18, 0.24, 0.30) * spec;
+        color += vec3<f32>(0.16, 0.22, 0.28) * spec;
     } else {
         // Mode 3: Scientific Data Overlays (6 selectable layers)
         let hill = compute_hillshade(in.slope_en, 1.05);

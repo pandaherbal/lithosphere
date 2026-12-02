@@ -286,15 +286,17 @@ pub fn run_hydrology_pass_2(
             }
             continue;
         }
-        // Candidate highland depression bowl purely from topography (`depth > 30 m`).
-        if depth[i] > 30.0 {
+        // Candidate highland depression bowl right out to its natural 0 m shoreline (`depth > 0.5 m`),
+        // filtered per-basin below by depth & inflow so we never create a hard 30 m step cliff at the shore!
+        if depth[i] > 0.5 {
             highland_candidate[i] = true;
         }
     }
 
     // Group highland depression bowls into connected components and filter per-BASIN:
-    // require real basin inflow (`max_flux >= 1600`) and real 2D basin width (prune 1-cell-wide
-    // corridor arms so lakes look rounded & organic like the Inland Sea, never hex stick-figures!).
+    // require real basin depth (`max_depth >= 35 m`), inflow (`max_flux >= 1600`), and real 2D width.
+    let area_mult = (1.0 / cell_area_scale(planet.level)).round() as usize;
+    let min_highland_lake_cells = (3 * area_mult).min(36);
     let mut highland_lake = vec![false; n];
     {
         let mut visited = vec![false; n];
@@ -307,9 +309,11 @@ pub fn run_hydrology_pass_2(
             let mut comp = Vec::new();
             stack.push(start);
             let mut max_basin_flux = 0.0_f32;
+            let mut max_basin_depth = 0.0_f32;
             while let Some(u) = stack.pop() {
                 comp.push(u);
                 max_basin_flux = max_basin_flux.max(flux[u]);
+                max_basin_depth = max_basin_depth.max(depth[u]);
                 for &nbr in &planet.neighbors[u] {
                     if nbr != NO_NEIGHBOR {
                         let ni = nbr as usize;
@@ -320,7 +324,10 @@ pub fn run_hydrology_pass_2(
                     }
                 }
             }
-            if comp.len() >= 3 && max_basin_flux >= 1_600.0 {
+            if comp.len() >= min_highland_lake_cells
+                && max_basin_depth >= 35.0
+                && max_basin_flux >= 1_600.0
+            {
                 for &u in &comp {
                     highland_lake[u] = true;
                 }
@@ -387,40 +394,138 @@ pub fn run_hydrology_pass_2(
         }
     }
 
-    // Build the continuous signed waterline field (`lake_shore_sdf`) for highland lakes:
-    // `+depth` inside highland lake bowls, `water_surface - terrain_elev` (< 0) on dry rim slopes,
-    // `-500.0` far away — so shorelines contour smoothly at `0.0` just like ocean/inland seas!
+    // Build a truly continuous, smooth signed waterline field (`lake_shore_sdf`) for highland lakes:
+    // - Each surviving lake bowl gets its constant spill-plane elevation `W_spill` (minimum `true_filled`),
+    //   so `W_spill - elevation` transitions smoothly through `0.0` across the shoreline just like
+    //   `sea_level - elevation` does on oceans & below-sea-level inland seas (zero artificial step cliff!).
+    // - Propagate `W_spill` across a 3-ring dry halo around every lake so triangles bordering the shore
+    //   never interpolate against a `-500 m` background cliff.
+    // - Apply 2 light Laplacian smoothing passes strictly along the shoreline band to eliminate any
+    //   residual icosphere hex-corner kinks on gentle plains.
     let mut lake_shore_sdf = vec![-500.0_f32; n];
+    let mut surf_elev = vec![f32::NAN; n];
+    let mut ring_dist = vec![u8::MAX; n];
+    {
+        let mut visited = vec![false; n];
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if visited[start] || !highland_lake[start] {
+                continue;
+            }
+            visited[start] = true;
+            let mut comp = Vec::new();
+            let mut min_filled = f32::INFINITY;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                min_filled = min_filled.min(true_filled[u]);
+                for &nbr in &planet.neighbors[u] {
+                    if nbr != NO_NEIGHBOR {
+                        let ni = nbr as usize;
+                        if !visited[ni] && highland_lake[ni] {
+                            visited[ni] = true;
+                            stack.push(ni);
+                        }
+                    }
+                }
+            }
+            for &u in &comp {
+                surf_elev[u] = min_filled;
+                ring_dist[u] = 0;
+                lake_shore_sdf[u] = (min_filled - planet.elevation[u]).max(0.5);
+            }
+        }
+    }
+
+    // Propagate basin water surface across a 3-ring dry land halo (`ring 1, 2, 3`).
+    let mut frontier: Vec<usize> = (0..n).filter(|&i| ring_dist[i] == 0).collect();
+    for ring in 1u8..=3 {
+        let mut next_frontier = Vec::new();
+        let mut candidates = Vec::new();
+        for &u in &frontier {
+            for &nbr in &planet.neighbors[u] {
+                if nbr == NO_NEIGHBOR {
+                    continue;
+                }
+                let ni = nbr as usize;
+                if ring_dist[ni] == u8::MAX && planet.elevation[ni] > sea_level && !is_lake[ni] {
+                    ring_dist[ni] = ring;
+                    candidates.push(ni);
+                }
+            }
+        }
+        for &j in &candidates {
+            let mut sum = 0.0_f32;
+            let mut cnt = 0.0_f32;
+            for &nbr in &planet.neighbors[j] {
+                if nbr != NO_NEIGHBOR {
+                    let ni = nbr as usize;
+                    if ring_dist[ni] < ring && surf_elev[ni].is_finite() {
+                        sum += surf_elev[ni];
+                        cnt += 1.0;
+                    }
+                }
+            }
+            if cnt > 0.0 {
+                let w_surf = sum / cnt;
+                surf_elev[j] = w_surf;
+                // Keep real continuous dry-slope elevation (`W_spill - elev`), clamped <= -0.5
+                // so trimmed arms or lower neighboring valleys never create false outside lakes.
+                lake_shore_sdf[j] = (w_surf - planet.elevation[j]).clamp(-500.0, -0.5);
+                next_frontier.push(j);
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    // Mark the 2-ring shoreline band (lake edge + rings 1..2) for gentle SDF contour smoothing.
+    let mut shore_band = vec![false; n];
     for i in 0..n {
-        if highland_lake[i] {
+        if ring_dist[i] == 1 || ring_dist[i] == 2 {
+            shore_band[i] = true;
+        } else if ring_dist[i] == 0 {
+            let near_dry = planet.neighbors[i].iter().any(|&nbr| {
+                nbr != NO_NEIGHBOR && (ring_dist[nbr as usize] == 1 || ring_dist[nbr as usize] == 2)
+            });
+            if near_dry {
+                shore_band[i] = true;
+            }
+        }
+    }
+    for _pass in 0..2 {
+        let prev = lake_shore_sdf.clone();
+        for i in 0..n {
+            if !shore_band[i] {
+                continue;
+            }
+            let mut sum = 0.0_f32;
+            let mut cnt = 0.0_f32;
+            for &nbr in &planet.neighbors[i] {
+                if nbr != NO_NEIGHBOR {
+                    let ni = nbr as usize;
+                    if ring_dist[ni] <= 3 {
+                        sum += prev[ni];
+                        cnt += 1.0;
+                    }
+                }
+            }
+            if cnt > 0.0 {
+                let avg = sum / cnt;
+                lake_shore_sdf[i] = prev[i] * 0.56 + avg * 0.44;
+            }
+        }
+    }
+
+    // Synchronize highland `is_lake` and `lake_depth_m` with the smoothed `lake_shore_sdf > 0.0`
+    // contour so rivers, labels, and GPU rendering all agree to exact sub-pixel shoreline precision!
+    for i in 0..n {
+        if planet.elevation[i] > sea_level && lake_shore_sdf[i] > 0.0 {
             is_lake[i] = true;
-            let d = depth[i].max(20.0);
-            lake_depth_m[i] = d;
-            lake_shore_sdf[i] = d;
+            lake_depth_m[i] = lake_shore_sdf[i];
             // Endorheic basin check: arid basins with modest inflow terminate inside the lake.
             if planet.rainfall[i] < 240.0 && flux[i] < 3200.0 {
                 flow_dir[i] = NO_NEIGHBOR;
             }
-        }
-    }
-    for j in 0..n {
-        if highland_lake[j] || planet.elevation[j] <= sea_level {
-            continue;
-        }
-        let mut surf_sum = 0.0_f32;
-        let mut surf_cnt = 0.0_f32;
-        for &nbr in &planet.neighbors[j] {
-            if nbr != NO_NEIGHBOR {
-                let ni = nbr as usize;
-                if highland_lake[ni] {
-                    surf_sum += true_filled[ni];
-                    surf_cnt += 1.0;
-                }
-            }
-        }
-        if surf_cnt > 0.0 {
-            let water_surf = surf_sum / surf_cnt;
-            lake_shore_sdf[j] = (water_surf - planet.elevation[j]).clamp(-600.0, -12.0);
         }
     }
 
@@ -546,7 +651,7 @@ fn find_connected_oceans(
         components.push(comp);
     }
 
-    let min_ocean_cells = (total_water / 50).clamp(16, 64);
+    let min_ocean_cells = (total_water / 45).max(16);
     for comp in components {
         if comp.len() >= min_ocean_cells {
             for idx in comp {
@@ -907,7 +1012,8 @@ fn extract_vector_rivers(
     //    watershed length (`>= min_basin_hops`) or major discharge (`>= 2.2 * trunk_threshold`,
     //    e.g. a lake-fed outlet), eliminating parallel coastal rills.
     //    Level 7 edges are half as long as Level 6, so `10` hops == `5` L6 hops physically!
-    let min_basin_hops: u16 = if planet.level >= 7 { 10 } else { 5 };
+    let linear_scale: u16 = 1u16 << (planet.level.saturating_sub(6).min(3) as u16);
+    let min_basin_hops: u16 = 5 * linear_scale;
     let tributary_threshold = (trunk_threshold * 0.25).max(800.0);
     let mut in_network = vec![false; n];
     for i in 0..n {
@@ -952,7 +1058,7 @@ fn extract_vector_rivers(
                 && !upstream_dry[i].iter().any(|&u| in_network[u])
         })
         .collect();
-    let max_climb_hops = if planet.level >= 7 { 8usize } else { 5usize };
+    let max_climb_hops = (5 * linear_scale as usize).min(24);
     for head in initial_headwaters {
         let mut curr = head;
         for _step in 0..max_climb_hops {
@@ -1228,7 +1334,11 @@ fn extract_vector_rivers(
             continue;
         }
 
-        let meander_octaves = if planet.level >= 7 { 2usize } else { 3usize };
+        let meander_octaves = match planet.level {
+            0..=6 => 3usize,
+            7 => 2usize,
+            _ => 1usize,
+        };
         let meandered = refine_river_meandering(
             &raw_points,
             seed ^ (start as u64 * 0x9E37_79B9),

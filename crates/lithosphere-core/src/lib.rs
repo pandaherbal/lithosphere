@@ -38,10 +38,10 @@ pub use sphere::{
 };
 pub use tectonics::{
     MAX_ELEVATION_M, MIN_ELEVATION_M, MantleHotspot, PlateCell, TectonicConfig, TectonicPlate,
-    TectonicState, WilsonStatus, compute_force_driven_poles, enforce_no_net_rotation,
-    initialize_tectonics, oceanic_subsidence_depth, step_tectonics,
+    TectonicState, WilsonStatus, WorldStartMode, compute_force_driven_poles,
+    enforce_no_net_rotation, initialize_tectonics, oceanic_subsidence_depth, step_tectonics,
 };
 pub use world::{
-    CrustType, DEFAULT_SUBDIVISION_LEVEL, DirtyStages, HIGH_RES_SUBDIVISION_LEVEL, PhysicalPlanet,
-    PoliticalEra, PoliticalLayer, World,
+    CrustType, DEFAULT_SUBDIVISION_LEVEL, DirtyStages, HIGH_RES_SUBDIVISION_LEVEL,
+    MAX_SUBDIVISION_LEVEL, PhysicalPlanet, PoliticalEra, PoliticalLayer, World,
 };

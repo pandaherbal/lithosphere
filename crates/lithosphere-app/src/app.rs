@@ -12,10 +12,11 @@ use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, Color32, PointerButton, Pos2, Sense, Vec2};
 use glam::Vec3;
 use lithosphere_core::{
-    ClimateConfig, DirtyStages, ExportVisualStyle, FlatProjection, HydrologyConfig,
-    LithoProjectFile, PaintBrushTool, PoliticalEra, ProjectPreferences, ProjectionExportConfig,
-    TectonicConfig, WilsonStatus, World, XyzTileExportConfig, export_heightmap_16bit_png,
-    export_projection_png, export_xyz_tiles, load_project_file, save_project_file,
+    ClimateConfig, DEFAULT_SUBDIVISION_LEVEL, DirtyStages, ExportVisualStyle, FlatProjection,
+    HydrologyConfig, LithoProjectFile, MAX_SUBDIVISION_LEVEL, PaintBrushTool, PoliticalEra,
+    ProjectPreferences, ProjectionExportConfig, TectonicConfig, WilsonStatus, World,
+    WorldStartMode, XyzTileExportConfig, export_heightmap_16bit_png, export_projection_png,
+    export_xyz_tiles, load_project_file, save_project_file,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -350,6 +351,7 @@ pub struct LithosphereApp {
     pub plate_count_setting: u8,
     pub continental_ratio_setting: f32,
     pub dt_myr_setting: f32,
+    pub start_mode_setting: WorldStartMode,
 
     // Stage 2: Hybrid Paint Brushes, Climate & Hydrology state
     pub brush_tool: PaintBrushTool,
@@ -418,10 +420,29 @@ impl LithosphereApp {
                             climate,
                             hydrology,
                         } => {
-                            let mut w = World::with_config(seed, config);
-                            w.climate_config = climate;
-                            w.hydrology_config = hydrology;
-                            w.rebuild_surface_and_hydrology();
+                            let tx_prog = resp_tx.clone();
+                            let ctx_prog = repaint_ctx.clone();
+                            let w = World::with_full_config_progress(
+                                seed,
+                                DEFAULT_SUBDIVISION_LEVEL,
+                                config,
+                                climate,
+                                hydrology,
+                                move |step, total| {
+                                    if step == total {
+                                        let _ = tx_prog.send(WorkerResponse::StatusProgress(
+                                            "Building climate & rivers...".to_string(),
+                                        ));
+                                        ctx_prog.request_repaint();
+                                    } else if step % 2 == 0 {
+                                        let myr = (step as f32 / total.max(1) as f32) * 60.0;
+                                        let _ = tx_prog.send(WorkerResponse::StatusProgress(
+                                            format!("Simulating tectonics ({myr:.0} / 60 Myr)..."),
+                                        ));
+                                        ctx_prog.request_repaint();
+                                    }
+                                },
+                            );
                             worker_world = w;
                             let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
                             let _ = resp_tx.send(WorkerResponse::WorldUpdated {
@@ -642,6 +663,7 @@ impl LithosphereApp {
             plate_count_setting: initial_config.plate_count,
             continental_ratio_setting: initial_config.continental_ratio,
             dt_myr_setting: initial_config.dt_myr,
+            start_mode_setting: initial_config.start_mode,
             brush_tool: PaintBrushTool::Navigate,
             brush_radius_deg: 5.5,
             brush_strength: 0.55,
@@ -669,6 +691,7 @@ impl LithosphereApp {
             plate_count: self.plate_count_setting,
             continental_ratio: self.continental_ratio_setting,
             dt_myr: self.dt_myr_setting,
+            start_mode: self.start_mode_setting,
         }
     }
 
@@ -748,8 +771,8 @@ impl LithosphereApp {
     }
 
     pub fn set_tectonics_frozen(&mut self, frozen: bool) {
-        // Level-7 high-res worlds stay frozen to keep interactive performance high.
-        if self.world.physical.level >= 7 && !frozen {
+        // High-res subdivided worlds (L8 / L9) stay frozen to keep interactive performance high.
+        if self.world.physical.level > DEFAULT_SUBDIVISION_LEVEL && !frozen {
             return;
         }
         self.world.tectonics.frozen = frozen;
@@ -781,14 +804,19 @@ impl LithosphereApp {
         let _ = self.worker_tx.send(WorkerRequest::ClearTerrainOverrides);
     }
 
-    /// Subdivides the frozen Level-6 world to Level 7 (`163,842` vertices) on the worker thread.
+    /// Subdivides the planet by one level (L7 -> L8 `655k` -> L9 `2.62M` vertices) on the worker thread.
     pub fn subdivide_to_high_res(&mut self) {
-        if self.world.physical.level >= 7 || self.worker_busy {
+        if self.world.physical.level >= MAX_SUBDIVISION_LEVEL || self.worker_busy {
             return;
         }
+        let next_level = self.world.physical.level + 1;
         self.tectonics_playing = false;
         self.worker_busy = true;
-        self.worker_status_label = "Subdividing to Level 7...".to_string();
+        self.worker_status_label = if next_level >= MAX_SUBDIVISION_LEVEL {
+            format!("Finalizing Level {next_level} (2.6M verts)...")
+        } else {
+            format!("Subdividing to Level {next_level}...")
+        };
         let _ = self.worker_tx.send(WorkerRequest::SubdivideToHighRes);
     }
 
@@ -796,10 +824,12 @@ impl LithosphereApp {
     pub fn reset_tectonic_settings_to_default(&mut self) {
         let def = TectonicConfig::default();
         let structural_changed = self.plate_count_setting != def.plate_count
-            || (self.continental_ratio_setting - def.continental_ratio).abs() > 1e-4;
+            || (self.continental_ratio_setting - def.continental_ratio).abs() > 1e-4
+            || self.start_mode_setting != def.start_mode;
         self.plate_count_setting = def.plate_count;
         self.continental_ratio_setting = def.continental_ratio;
         self.dt_myr_setting = def.dt_myr;
+        self.start_mode_setting = def.start_mode;
         self.playback_speed = PlaybackSpeed::Half;
         self.show_plate_boundaries = false;
         if structural_changed {
@@ -988,7 +1018,10 @@ impl LithosphereApp {
     fn dispatch_world_rebuild(&mut self, seed: u64) {
         self.dirty.mark_tectonics_dirty();
         self.worker_busy = true;
-        self.worker_status_label = "Generating world...".to_string();
+        self.worker_status_label = match self.start_mode_setting {
+            WorldStartMode::Mature60Myr => "Simulating tectonics (0 / 60 Myr)...".to_string(),
+            WorldStartMode::Fresh0Myr => "Generating world...".to_string(),
+        };
         let _ = self.worker_tx.send(WorkerRequest::RebuildWorld {
             seed,
             config: self.current_tectonic_config(),
@@ -1019,6 +1052,7 @@ impl LithosphereApp {
                     self.plate_count_setting = preferences.tectonic_config.plate_count;
                     self.continental_ratio_setting = preferences.tectonic_config.continental_ratio;
                     self.dt_myr_setting = preferences.tectonic_config.dt_myr;
+                    self.start_mode_setting = preferences.tectonic_config.start_mode;
                     self.camera.center_lat = preferences.center_lat;
                     self.camera.target_lat = preferences.center_lat;
                     self.camera.center_lon = preferences.center_lon;

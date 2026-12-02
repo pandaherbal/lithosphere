@@ -108,24 +108,54 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
 
     ui.add_space(8.0);
 
-    // Card 3: Optional High-Resolution Subdivision (Level 6 -> Level 7, 163,842 vertices).
+    // Card 3: Progressive High-Resolution Subdivision (L7 live -> L8 High-Res -> L9 Finalize).
     inspector_card(ui, palette, "Mesh Resolution", |ui| {
         let level = app.world.physical.level;
         let verts = app.world.physical.positions.len();
+        let spacing_km = match level {
+            0..=5 => 210,
+            6 => 104,
+            7 => 52,
+            8 => 26,
+            _ => 13,
+        };
+        let verts_label = if verts >= 1_000_000 {
+            format!("{:.2}M verts", verts as f32 / 1_000_000.0)
+        } else {
+            format!("{}k verts", verts / 1000)
+        };
         ui.label(
-            egui::RichText::new(format!("Active: Level {level} ({verts} vertices)"))
+            egui::RichText::new(format!("Active: Level {level} ({verts_label} · ~{spacing_km} km)"))
                 .monospace()
                 .size(11.0)
                 .color(palette.ink),
         );
 
         ui.add_space(5.0);
-        if level < 7 {
+        if level < 8 {
             ui.add_enabled_ui(!app.worker_busy, |ui| {
-                if ochre_action_button(ui, palette, "Subdivide to High-Res (L7)")
+                if ochre_action_button(ui, palette, "Subdivide to High-Res (L8 · 655k)")
                     .on_hover_text(
-                        "Freezes tectonics and subdivides to 163,842 vertices (~50 km spacing) \
-                         for crisp coastlines and fine tributary rivers",
+                        "Freezes tectonics and subdivides to 655,362 vertices (~26 km spacing) \
+                         for crisp coastlines and detailed lakes while preserving your rivers",
+                    )
+                    .clicked()
+                {
+                    app.subdivide_to_high_res();
+                }
+            });
+        } else if level == 8 {
+            ui.label(
+                egui::RichText::new("High-Res Level 8 active (tectonics frozen).")
+                    .size(11.0)
+                    .color(palette.blue),
+            );
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!app.worker_busy, |ui| {
+                if ochre_action_button(ui, palette, "Finalize Ultra-Res (L9 · 2.6M)")
+                    .on_hover_text(
+                        "Final export resolution: 2,621,442 vertices (~13 km spacing). \
+                         Uses ~2 GB RAM and takes ~5 seconds — best used when ready to export.",
                     )
                     .clicked()
                 {
@@ -134,7 +164,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
             });
         } else {
             ui.label(
-                egui::RichText::new("High-Res Level 7 active (tectonics frozen).")
+                egui::RichText::new("Finalize Level 9 active (2.62M vertices, tectonics frozen).")
                     .size(11.0)
                     .color(palette.blue),
             );

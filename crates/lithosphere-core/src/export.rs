@@ -810,35 +810,118 @@ fn topo_hypsometry(elev: f32) -> Vec3 {
 }
 
 fn topo_lake_bathymetry(depth: f32) -> Vec3 {
-    let shallow = srgb_to_lin(0.68, 0.86, 0.93);
-    let mid = srgb_to_lin(0.42, 0.69, 0.86);
-    let deep = srgb_to_lin(0.23, 0.48, 0.72);
+    let shallow = srgb_to_lin(0.70, 0.87, 0.94);
+    let mid = srgb_to_lin(0.44, 0.70, 0.87);
+    let deep = srgb_to_lin(0.24, 0.49, 0.73);
     let abyss = srgb_to_lin(0.14, 0.32, 0.56);
-    let mut c = shallow.lerp(mid, smoothstep(20.0, 220.0, depth));
-    c = c.lerp(deep, smoothstep(200.0, 900.0, depth));
-    c = c.lerp(abyss, smoothstep(850.0, 3200.0, depth));
+    let mut c = shallow.lerp(mid, smoothstep(5.0, 140.0, depth));
+    c = c.lerp(deep, smoothstep(120.0, 580.0, depth));
+    c = c.lerp(abyss, smoothstep(540.0, 2100.0, depth));
     c
 }
 
-fn satellite_biome_albedo(biome_id: u8) -> Vec3 {
-    match biome_id {
-        1 => srgb_to_lin(0.14, 0.36, 0.14),
-        2 => srgb_to_lin(0.20, 0.42, 0.18),
-        3 => srgb_to_lin(0.45, 0.54, 0.26),
-        4 => srgb_to_lin(0.79, 0.69, 0.50),
-        5 => srgb_to_lin(0.68, 0.63, 0.51),
-        6 => srgb_to_lin(0.66, 0.59, 0.39),
-        7 => srgb_to_lin(0.58, 0.56, 0.40),
-        8 => srgb_to_lin(0.48, 0.54, 0.31),
-        9 => srgb_to_lin(0.26, 0.46, 0.22),
-        10 => srgb_to_lin(0.28, 0.47, 0.25),
-        11 => srgb_to_lin(0.32, 0.48, 0.25),
-        12 => srgb_to_lin(0.27, 0.43, 0.24),
-        13 => srgb_to_lin(0.22, 0.35, 0.23),
-        14 => srgb_to_lin(0.50, 0.52, 0.42),
-        15 => srgb_to_lin(0.93, 0.96, 0.99),
-        _ => srgb_to_lin(0.26, 0.45, 0.24),
-    }
+fn sat_hash31(p_in: Vec3) -> f32 {
+    let mut p = (p_in * 0.1031).fract();
+    let d = p.dot(Vec3::new(p.z, p.y, p.x) + Vec3::splat(31.32));
+    p += Vec3::splat(d);
+    ((p.x + p.y) * p.z).fract()
+}
+
+fn sat_noise3(p: Vec3) -> f32 {
+    let i = p.floor();
+    let f = p - i;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let n000 = sat_hash31(i);
+    let n100 = sat_hash31(i + Vec3::new(1.0, 0.0, 0.0));
+    let n010 = sat_hash31(i + Vec3::new(0.0, 1.0, 0.0));
+    let n110 = sat_hash31(i + Vec3::new(1.0, 1.0, 0.0));
+    let n001 = sat_hash31(i + Vec3::new(0.0, 0.0, 1.0));
+    let n101 = sat_hash31(i + Vec3::new(1.0, 0.0, 1.0));
+    let n011 = sat_hash31(i + Vec3::new(0.0, 1.0, 1.0));
+    let n111 = sat_hash31(i + Vec3::new(1.0, 1.0, 1.0));
+    let nx00 = n000 + (n100 - n000) * u.x;
+    let nx10 = n010 + (n110 - n010) * u.x;
+    let nx01 = n001 + (n101 - n001) * u.x;
+    let nx11 = n011 + (n111 - n011) * u.x;
+    let nxy0 = nx00 + (nx10 - nx00) * u.y;
+    let nxy1 = nx01 + (nx11 - nx01) * u.y;
+    (nxy0 + (nxy1 - nxy0) * u.z) * 2.0 - 1.0
+}
+
+fn sat_fbm3(p: Vec3) -> f32 {
+    sat_noise3(p) * 0.55
+        + sat_noise3(p * 2.13 + Vec3::new(7.1, 13.7, 5.3)) * 0.30
+        + sat_noise3(p * 4.41 + Vec3::new(19.3, 3.9, 11.7)) * 0.15
+}
+
+fn satellite_land_albedo(
+    n: Vec3,
+    lat_deg: f32,
+    elev: f32,
+    temp_c: f32,
+    rain_mm: f32,
+    slope_norm: f32,
+) -> Vec3 {
+    let detail = sat_fbm3(n * 22.0);
+    let micro = sat_fbm3(n * 68.0);
+    let abs_lat = lat_deg.abs();
+
+    let aridity_ref = (20.0 * temp_c.max(0.0) + 280.0).max(260.0);
+    let moist = (rain_mm + detail * 95.0 + micro * 35.0) / aridity_ref;
+    let warmth = smoothstep(5.0, 23.0, temp_c);
+
+    let hot_desert = srgb_to_lin(0.81, 0.72, 0.52)
+        .lerp(srgb_to_lin(0.74, 0.61, 0.43), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
+    let cool_desert = srgb_to_lin(0.71, 0.66, 0.53)
+        .lerp(srgb_to_lin(0.64, 0.58, 0.46), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
+    let desert_col = cool_desert.lerp(hot_desert, warmth);
+
+    let steppe_col = srgb_to_lin(0.57, 0.60, 0.38)
+        .lerp(srgb_to_lin(0.64, 0.61, 0.35), warmth)
+        * (0.95 + 0.09 * micro);
+    let temp_forest = srgb_to_lin(0.30, 0.49, 0.21)
+        .lerp(srgb_to_lin(0.46, 0.58, 0.27), (0.48 + 0.42 * detail).clamp(0.0, 1.0))
+        * (0.94 + 0.10 * micro);
+    let rainforest = srgb_to_lin(0.14, 0.36, 0.15)
+        .lerp(srgb_to_lin(0.20, 0.42, 0.18), (0.5 + 0.40 * detail).clamp(0.0, 1.0))
+        * (0.95 + 0.09 * micro);
+
+    let mut veg = desert_col.lerp(steppe_col, smoothstep(0.45, 0.92, moist));
+    veg = veg.lerp(temp_forest, smoothstep(0.88, 1.48, moist));
+    let tropical_weight = smoothstep(1.55, 2.35, moist) * smoothstep(15.0, 22.0, temp_c);
+    veg = veg.lerp(rainforest, tropical_weight);
+
+    let taiga_col = srgb_to_lin(0.21, 0.36, 0.22)
+        .lerp(srgb_to_lin(0.28, 0.41, 0.25), (0.5 + 0.4 * detail).clamp(0.0, 1.0));
+    let tundra_col = srgb_to_lin(0.48, 0.50, 0.39)
+        .lerp(srgb_to_lin(0.55, 0.53, 0.44), (0.5 + 0.4 * detail).clamp(0.0, 1.0));
+    let snow_col = srgb_to_lin(0.92, 0.95, 0.98);
+
+    let taiga_t = smoothstep(6.0, -0.5, temp_c + detail * 1.2) * smoothstep(0.55, 1.05, moist);
+    veg = veg.lerp(taiga_col, taiga_t * 0.85);
+    let tundra_t = smoothstep(-0.8, -6.8, temp_c + detail * 1.4);
+    veg = veg.lerp(tundra_col, tundra_t * 0.88);
+
+    let upland_brown = srgb_to_lin(0.58, 0.50, 0.38)
+        .lerp(srgb_to_lin(0.48, 0.42, 0.35), (0.5 + 0.45 * micro).clamp(0.0, 1.0));
+    let alpine_rock = srgb_to_lin(0.47, 0.43, 0.38)
+        .lerp(srgb_to_lin(0.37, 0.35, 0.33), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
+    let hill_rock = smoothstep(1250.0, 2850.0, elev + detail * 280.0);
+    let steep_rock = smoothstep(0.25, 0.88, slope_norm) * smoothstep(550.0, 1550.0, elev);
+    let rock_blend = (hill_rock * 0.88).max(steep_rock * 0.82).clamp(0.0, 1.0);
+    let rock_col = upland_brown.lerp(alpine_rock, smoothstep(2300.0, 4200.0, elev + micro * 220.0));
+    let mut col = veg.lerp(rock_col, rock_blend);
+
+    let snowline_m = 4650.0
+        + (2100.0 - 4650.0) * smoothstep(22.0, 68.0, abs_lat)
+        + detail * 320.0
+        + micro * 150.0;
+    let cliff_shed = 1.0 - smoothstep(0.70, 1.40, slope_norm) * 0.45;
+    let alpine_snow = smoothstep(snowline_m, snowline_m + 1050.0, elev) * cliff_shed;
+    let polar_ice = smoothstep(-7.2, -13.5, temp_c + detail * 1.6)
+        * smoothstep(58.0, 72.0, abs_lat + detail * 3.0);
+    col = col.lerp(snow_col, alpine_snow.max(polar_ice).clamp(0.0, 0.94));
+    col
 }
 
 fn koppen_color(biome_id: u8) -> Vec3 {
@@ -937,23 +1020,41 @@ fn shade_surface_sample(
             c.lerp(paper_ink, shore * 0.78)
         }
         ExportVisualStyle::Satellite => {
-            let sat_deep = srgb_to_lin(0.08, 0.21, 0.42);
-            let sat_mid = srgb_to_lin(0.12, 0.31, 0.54);
-            let sat_shelf = srgb_to_lin(0.20, 0.49, 0.67);
-            let mut ocean = sat_deep.lerp(sat_mid, smoothstep(-6500.0, -2400.0, s.elev));
-            ocean = ocean.lerp(sat_shelf, smoothstep(-2200.0, -40.0, s.elev));
+            let n = Vec3::new(
+                lat_rad.cos() * lon_rad.sin(),
+                lat_rad.sin(),
+                lat_rad.cos() * lon_rad.cos(),
+            );
+            let sea_tex = sat_fbm3(n * 18.0);
+            let sat_abyss = srgb_to_lin(0.05, 0.14, 0.34);
+            let sat_deep = srgb_to_lin(0.08, 0.23, 0.47);
+            let sat_mid = srgb_to_lin(0.14, 0.37, 0.61);
+            let sat_shelf = srgb_to_lin(0.31, 0.63, 0.78);
+            let sat_shoal = srgb_to_lin(0.45, 0.76, 0.85);
+            let mut ocean = sat_abyss.lerp(sat_deep, smoothstep(-6800.0, -3000.0, s.elev));
+            ocean = ocean.lerp(sat_mid, smoothstep(-2900.0, -950.0, s.elev));
+            ocean = ocean.lerp(sat_shelf, smoothstep(-950.0, -190.0, s.elev));
+            ocean = ocean.lerp(sat_shoal, smoothstep(-200.0, -15.0, s.elev));
+            let sea_hill = compute_hillshade(s.slope_e, s.slope_n, 0.55);
+            ocean *= (0.92 + 0.15 * ((sea_hill - 0.68) / 0.52)) * (0.97 + 0.05 * sea_tex);
 
-            let biome = satellite_biome_albedo(s.biome_id);
-            let rock = srgb_to_lin(0.54, 0.48, 0.41);
-            let snow = srgb_to_lin(0.93, 0.96, 0.99);
-            let mut land = biome.lerp(rock, smoothstep(2200.0, 3800.0, s.elev));
-            land = land.lerp(snow, smoothstep(3900.0, 5600.0, s.elev));
-            land = land.lerp(snow, smoothstep(-2.0, -10.0, s.temp_c) * 0.82);
+            let slope_norm = (s.slope_e * s.slope_e + s.slope_n * s.slope_n).sqrt() / 42_000.0;
+            let land = satellite_land_albedo(
+                n,
+                lat_rad.to_degrees(),
+                s.elev,
+                s.temp_c,
+                s.rain_mm,
+                slope_norm,
+            );
+            let micro_amp = smoothstep(250.0, 2200.0, s.elev) * 5800.0;
+            let ms_e = sat_fbm3(n * 82.0) * micro_amp;
+            let ms_n = sat_fbm3(n * 82.0 + Vec3::new(17.3, 9.1, 23.7)) * micro_amp;
+            let hill = compute_hillshade(s.slope_e + ms_e, s.slope_n + ms_n, 1.38);
 
-            let hill = compute_hillshade(s.slope_e, s.slope_n, 1.30);
             let mut c = ocean.lerp(land * hill, land_mask);
-            let sat_lake = srgb_to_lin(0.20, 0.48, 0.66)
-                .lerp(srgb_to_lin(0.09, 0.25, 0.46), smoothstep(40.0, 1200.0, lake_depth_pos));
+            let sat_lake = srgb_to_lin(0.32, 0.63, 0.77)
+                .lerp(srgb_to_lin(0.11, 0.28, 0.50), smoothstep(15.0, 680.0, lake_depth_pos));
             c = c.lerp(sat_lake, lake_mask * land_mask);
             c
         }

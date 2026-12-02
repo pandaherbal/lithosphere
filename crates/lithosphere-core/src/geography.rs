@@ -67,7 +67,7 @@ pub fn extract_physical_labels(
         return Vec::new();
     }
 
-    let level_area_scale = if planet.level >= 7 { 4.0_f32 } else { 1.0_f32 };
+    let level_area_scale = 4.0_f32.powi((planet.level as i32 - 6).max(0));
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x4C41_4245_4C53_0005);
     let mut used_names: HashSet<String> = HashSet::new();
     let mut labels = Vec::new();

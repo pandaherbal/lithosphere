@@ -207,9 +207,14 @@ pub fn simulate_climate(
         }
     }
 
-    // Diffuse coastal current anomaly smoothly into nearby ocean & coastal land (~5 hops).
+    // Scale hop-based diffusion & advection counts cleanly for mesh level (L6=1x, L7=2x, L8=4x, L9=8x)
+    // so coastal currents and moisture penetrate the exact same real-world km inland at every level!
+    let level_steps: usize = 1usize << (planet.level.saturating_sub(6).min(3) as usize);
+    let current_passes = (6 * level_steps).min(24);
+
+    // Diffuse coastal current anomaly smoothly into nearby ocean & coastal land.
     let mut diffused_anomaly = current_anomaly.clone();
-    for _ in 0..6 {
+    for _ in 0..current_passes {
         let prev = diffused_anomaly.clone();
         diffused_anomaly
             .par_iter_mut()
@@ -224,13 +229,14 @@ pub fn simulate_climate(
                     }
                 }
                 // Preserve stronger signal on ocean and coastal margins; decay gently inland.
-                let decay = if is_land[i] { 0.82 } else { 0.94 };
-                *out = (sum / wsum) * decay + current_anomaly[i] * 0.25;
+                let decay = if is_land[i] { 0.85 } else { 0.95 };
+                *out = (sum / wsum) * decay + current_anomaly[i] * 0.22;
             });
     }
 
-    // Compute rough continentality (graph hops from nearest ocean cell) for winter/summer range & aridity.
-    let ocean_dist_hops = compute_distance_to_ocean(&is_land, &planet.neighbors, 24);
+    // Compute continentality (graph hops from nearest ocean cell) scaled to mesh resolution.
+    let max_ocean_hops = (24 * level_steps).min(160) as u8;
+    let ocean_dist_hops = compute_distance_to_ocean(&is_land, &planet.neighbors, max_ocean_hops);
 
     // ------------------------------------------------------------------------
     // 3. Mean Annual Temperature (Latitude + Elevation Lapse -6.5°C/km + Ocean Gyres)
@@ -250,7 +256,7 @@ pub fn simulate_climate(
             let lapse = -6.5 * elev_above_sea_km;
 
             // Deep continental interiors at high latitudes are slightly colder on average.
-            let cont_factor = (ocean_dist_hops[i] as f32 / 18.0).clamp(0.0, 1.0);
+            let cont_factor = (ocean_dist_hops[i] as f32 / (18.0 * level_steps as f32)).clamp(0.0, 1.0);
             let cont_cool = -3.0 * cont_factor * smoothstep(35.0, 65.0, abs_lat);
 
             (base_t + lapse + diffused_anomaly[i] + cont_cool).clamp(-45.0, 38.0)
@@ -284,7 +290,18 @@ pub fn simulate_climate(
         })
         .collect();
 
-    // Iteratively advect atmospheric humidity along wind trajectories (28 passes covers full continents).
+    // Iteratively advect atmospheric humidity along wind trajectories (scaled cleanly by level
+    // so moisture crosses full continents consistently at L6, L7, L8 & L9).
+    let advection_passes = match planet.level {
+        0..=6 => 28usize,
+        7 => 44usize,
+        8 => 56usize,
+        _ => 64usize,
+    };
+    // Per-hop condensation scales gently by edge length (`1 / 2^(L-6)`) so 1,000 km inland loses
+    // the same physical moisture fraction regardless of vertex spacing.
+    let hop_condense_scale = (1.0 / (level_steps as f32)).powf(0.55);
+
     let mut humidity = vec![0.0_f32; n];
     let mut precip_accum = vec![0.0_f32; n];
 
@@ -299,7 +316,7 @@ pub fn simulate_climate(
         }
     }
 
-    for _pass in 0..28 {
+    for _pass in 0..advection_passes {
         let prev_h = humidity.clone();
         let next: Vec<(f32, f32)> = (0..n)
             .into_par_iter()
@@ -354,7 +371,8 @@ pub fn simulate_climate(
                 let itcz_env = (-((abs_lat / 15.0).powi(2))).exp();
                 let itcz_wet = 1.0 + 1.15 * itcz_env;
                 let subtrop_dry = 1.0 - 0.66 * (-(((abs_lat - 27.0) / 8.5).powi(2))).exp();
-                let storm_track = 1.0 + 0.45 * (-(((abs_lat - 50.0) / 11.0).powi(2))).exp();
+                let storm_env = (-(((abs_lat - 50.0) / 12.5).powi(2))).exp();
+                let storm_track = 1.0 + 0.52 * storm_env;
                 let polar_dry = 1.0 - 0.55 * smoothstep(66.0, 84.0, abs_lat);
                 let band_factor = (itcz_wet * subtrop_dry * storm_track * polar_dry).clamp(0.16, 2.35);
 
@@ -372,23 +390,43 @@ pub fn simulate_climate(
                 } else {
                     0.0
                 };
-                let base_condense = (0.105 * band_factor * cold_suppress).clamp(0.025, 0.36);
-                let rain_frac = (base_condense + orographic_dump).clamp(0.02, 0.78);
+                let base_condense =
+                    (0.105 * band_factor * cold_suppress * hop_condense_scale).clamp(0.015, 0.36);
+                let rain_frac = (base_condense + orographic_dump).clamp(0.015, 0.78);
 
                 let dropped = incoming * rain_frac;
                 // High mountain barriers (> 2000 m) strip & block moisture passage (real rain shadows).
-                let barrier_loss = smoothstep(1800.0, 4800.0, elev_i) * 0.24;
-                // Equatorial ITCZ convergence & rainforest canopy evapotranspiration ("flying rivers")
-                // recycle moisture inland across tropical basins unless blocked by high mountains or cold currents.
+                let barrier_loss = smoothstep(1800.0, 4800.0, elev_i) * (0.24 * hop_condense_scale);
                 let lowland_factor = 1.0 - smoothstep(1200.0, 3000.0, elev_i);
+                let cont_factor =
+                    (ocean_dist_hops[i] as f32 / (18.0 * level_steps as f32)).clamp(0.0, 1.0);
+                // Equatorial ITCZ convergence & rainforest canopy evapotranspiration ("flying rivers").
                 let canopy_recycle = dropped * (0.64 * itcz_env * lowland_factor * cold_suppress);
-                let itcz_conv_recharge = 0.085 * itcz_env * lowland_factor * cold_suppress;
+                let itcz_conv_recharge =
+                    0.085 * hop_condense_scale * itcz_env * lowland_factor * cold_suppress;
+                // Mid-latitude baroclinic storm tracks & temperate broadleaf forest evapotranspiration:
+                // carries Atlantic/Pacific moisture across Western & Central European-scale plains
+                // (`Cfb`/`Dfb` deciduous forests) while still tapering into Central Asian steppe
+                // (`BSk`) deep inland (`cont_factor -> 1`) or behind mountain rain shadows!
+                let ocean_prox = 1.0 - 0.62 * cont_factor;
+                let temperate_recycle =
+                    dropped * (0.58 * storm_env * lowland_factor * ocean_prox * cold_suppress);
+                let storm_recharge = 0.052
+                    * hop_condense_scale
+                    * storm_env
+                    * lowland_factor
+                    * ocean_prox
+                    * cold_suppress;
                 let remaining_h = (incoming - dropped + canopy_recycle + itcz_conv_recharge
+                    + temperate_recycle
+                    + storm_recharge
                     - incoming * barrier_loss)
                     .clamp(0.02, 1.40);
 
-                // Convert condensed moisture fraction into annual rainfall (mm/yr).
-                let rain_mm = dropped * 10_600.0 * band_factor.sqrt() * cold_suppress;
+                // Convert condensed moisture fraction into annual rainfall (mm/yr), rescaled back
+                // by `1 / hop_condense_scale` so annual mm/yr stays invariant across L6..L9!
+                let rain_mm =
+                    (dropped / hop_condense_scale) * 10_600.0 * band_factor.sqrt() * cold_suppress;
                 (remaining_h, rain_mm)
             })
             .collect();
@@ -429,7 +467,7 @@ pub fn simulate_climate(
             let abs_lat = lat_deg.abs();
             let t_mean = temperature[i];
             let p_ann = rainfall[i];
-            let cont_factor = (ocean_dist_hops[i] as f32 / 18.0).clamp(0.0, 1.0);
+            let cont_factor = (ocean_dist_hops[i] as f32 / (18.0 * level_steps as f32)).clamp(0.0, 1.0);
 
             // Estimate seasonal temperature amplitude (larger in mid/high latitude continental interiors).
             let seasonal_amp = (2.0 + 18.0 * (abs_lat / 60.0).clamp(0.0, 1.0) * (0.45 + 0.55 * cont_factor))
@@ -613,23 +651,49 @@ mod tests {
         let mut eq_rainforest_or_monsoon = 0usize;
         let mut eq_desert = 0usize;
 
+        let mut temp_land = 0usize;
+        let mut temp_forest = 0usize;
+        let mut temp_desert = 0usize;
+
         for (i, &p) in world.physical.positions.iter().enumerate() {
             let (lat_deg, _) = vec3_to_lat_lon_deg(p);
-            if lat_deg.abs() <= 14.0 && world.physical.elevation[i] > 0.0 {
+            let abs_lat = lat_deg.abs();
+            if world.physical.elevation[i] <= 0.0 {
+                continue;
+            }
+            if abs_lat <= 14.0 {
                 eq_land += 1;
                 match KoppenBiome::from_id(world.physical.biome[i]) {
                     KoppenBiome::Af | KoppenBiome::Am => eq_rainforest_or_monsoon += 1,
                     KoppenBiome::BWh => eq_desert += 1,
                     _ => {}
                 }
+            } else if (36.0..=60.0).contains(&abs_lat) {
+                temp_land += 1;
+                match KoppenBiome::from_id(world.physical.biome[i]) {
+                    KoppenBiome::Cfb
+                    | KoppenBiome::Cfa
+                    | KoppenBiome::Csa
+                    | KoppenBiome::Dfb
+                    | KoppenBiome::Dfa
+                    | KoppenBiome::Dfc => temp_forest += 1,
+                    KoppenBiome::BWh | KoppenBiome::BWk => temp_desert += 1,
+                    _ => {}
+                }
             }
         }
 
-        assert!(eq_land > 100, "Expected equatorial land on default Level-6 world");
+        assert!(eq_land > 100, "Expected equatorial land on default Level-7 world");
         assert!(
             eq_rainforest_or_monsoon > eq_desert,
             "Equatorial belt should favor lush Af/Am rainforest over BWh desert \
              (eq_land={eq_land}, Af+Am={eq_rainforest_or_monsoon}, BWh={eq_desert})"
+        );
+        assert!(temp_land > 100, "Expected mid-latitude land on default Level-7 world");
+        assert!(
+            temp_forest > temp_desert,
+            "Mid-latitude belt (36°–60°) should produce abundant Europe-style temperate/continental forests \
+             (temp_land={temp_land}, forest={temp_forest}, desert={temp_desert})"
         );
     }
 }

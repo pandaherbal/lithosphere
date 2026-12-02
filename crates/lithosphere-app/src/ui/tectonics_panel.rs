@@ -3,7 +3,7 @@
 use crate::app::{LithosphereApp, PlaybackSpeed};
 use crate::ui::{ThemePalette, inspector_card, ochre_action_button, toggle_chip};
 use eframe::egui;
-use lithosphere_core::CrustType;
+use lithosphere_core::{CrustType, DEFAULT_SUBDIVISION_LEVEL, WorldStartMode};
 
 pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) {
     // Card 1: World Seed + Randomize (flexible TextEdit width so button never clips — Section 8).
@@ -37,6 +37,31 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
 
     // Card 2: Lithosphere Setup (expensive sliders apply only on `drag_stopped()` — Section 8).
     inspector_card(ui, palette, "Lithosphere Setup", |ui| {
+        ui.label("Starting History");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for mode in WorldStartMode::ALL {
+                let tip = match mode {
+                    WorldStartMode::Mature60Myr => {
+                        "Starts from dispersed continents and pre-simulates 60 Myr of gentle tectonic drift \
+                         so mountain ranges, trenches, and volcanic arcs exist from the start"
+                    }
+                    WorldStartMode::Fresh0Myr => {
+                        "Starts instantaneously at 0.0 Myr with freshly seeded continental plates"
+                    }
+                };
+                if toggle_chip(ui, palette, mode.label(), app.start_mode_setting == mode)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && app.start_mode_setting != mode
+                {
+                    app.start_mode_setting = mode;
+                    app.regenerate_current_seed();
+                }
+            }
+        });
+
+        ui.add_space(6.0);
         ui.label("Initial Tectonic Plates");
         let plates_resp = ui.add(
             egui::Slider::new(&mut app.plate_count_setting, 12..=24).suffix(" plates"),
@@ -67,7 +92,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
 
         ui.add_space(6.0);
         if toggle_chip(ui, palette, "Reset to Default", false)
-            .on_hover_text("Restore default plate count (18), crust ratio (0.32), step (2.0 Myr) & speed")
+            .on_hover_text("Restore default history (Mature 60 Myr), plates (18), crust ratio (0.32), step (2.0 Myr) & speed")
             .clicked()
         {
             app.reset_tectonic_settings_to_default();
@@ -111,20 +136,28 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            let locked_by_subdiv = app.world.physical.level > DEFAULT_SUBDIVISION_LEVEL;
             let freeze_label = if frozen {
                 "Unlock Tectonics"
             } else {
                 "Freeze & Lock Tectonics"
             };
-            if toggle_chip(ui, palette, freeze_label, frozen)
-                .on_hover_text("Freeze continental drift to lock geography for downstream stages")
-                .clicked()
-            {
-                app.set_tectonics_frozen(!frozen);
-            }
+            let freeze_tip = if locked_by_subdiv {
+                "Subdivided L8/L9 worlds stay frozen for performance — Reset or Randomize to return to live L7"
+            } else {
+                "Freeze continental drift to lock geography for downstream stages"
+            };
+            ui.add_enabled_ui(!locked_by_subdiv, |ui| {
+                if toggle_chip(ui, palette, freeze_label, frozen)
+                    .on_hover_text(freeze_tip)
+                    .clicked()
+                {
+                    app.set_tectonics_frozen(!frozen);
+                }
+            });
 
             if toggle_chip(ui, palette, "Reset", false)
-                .on_hover_text("Reset plates back to 0.0 Myr for the active seed")
+                .on_hover_text("Reset the active seed back to its starting tectonic state at Level 7")
                 .clicked()
             {
                 app.regenerate_current_seed();

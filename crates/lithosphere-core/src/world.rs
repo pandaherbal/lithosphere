@@ -10,7 +10,7 @@ use crate::hydrology::{
 use crate::overrides::{OverrideLayer, PaintBrushTool};
 use crate::sphere::{Icosphere, NO_NEIGHBOR, vec3_to_lat_lon_deg};
 use crate::tectonics::{
-    MAX_ELEVATION_M, MIN_ELEVATION_M, TectonicConfig, TectonicState, WilsonStatus,
+    MAX_ELEVATION_M, MIN_ELEVATION_M, TectonicConfig, TectonicState, WilsonStatus, WorldStartMode,
     initialize_tectonics, step_tectonics,
 };
 use glam::Vec3;
@@ -19,11 +19,18 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-/// Default live simulation subdivision level (`40,962` vertices).
-pub const DEFAULT_SUBDIVISION_LEVEL: u8 = 6;
+/// Default live simulation subdivision level (`163,842` vertices, ~52 km spacing).
+pub const DEFAULT_SUBDIVISION_LEVEL: u8 = 7;
 
-/// Optional high-resolution subdivision level (`163,842` vertices, ~50 km spacing).
-pub const HIGH_RES_SUBDIVISION_LEVEL: u8 = 7;
+/// Optional high-resolution subdivision level (`655,362` vertices, ~26 km spacing, frozen tectonics).
+pub const HIGH_RES_SUBDIVISION_LEVEL: u8 = 8;
+
+/// Optional ultra-resolution finalize subdivision level (`2,621,442` vertices, ~13 km spacing, frozen tectonics).
+pub const MAX_SUBDIVISION_LEVEL: u8 = 9;
+
+/// Backend tectonic warmup steps for `WorldStartMode::Mature60Myr` (`24 * 2.5 Myr = 60 Myr`).
+pub const MATURE_WARMUP_STEPS: u32 = 24;
+pub const MATURE_WARMUP_DT_MYR: f32 = 2.5;
 
 /// Top-level container for a Lithosphere world.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,13 +52,13 @@ pub struct World {
 }
 
 impl World {
-    /// Creates a new deterministic world at the default Level-6 resolution and runs
+    /// Creates a new deterministic world at the default Level-7 resolution and runs
     /// the full Phase 4 physical DAG (Tectonics -> Overrides -> Hydrology 1 -> Climate -> Hydrology 2).
     pub fn new(seed: u64) -> Self {
         Self::with_level_and_config(seed, DEFAULT_SUBDIVISION_LEVEL, TectonicConfig::default())
     }
 
-    /// Creates a new deterministic world at Level-6 resolution with custom tectonic parameters.
+    /// Creates a new deterministic world at Level-7 resolution with custom tectonic parameters.
     pub fn with_config(seed: u64, config: TectonicConfig) -> Self {
         Self::with_level_and_config(seed, DEFAULT_SUBDIVISION_LEVEL, config)
     }
@@ -63,8 +70,56 @@ impl World {
 
     /// Creates a new deterministic world at the given subdivision level and tectonic configuration.
     pub fn with_level_and_config(seed: u64, level: u8, config: TectonicConfig) -> Self {
+        Self::with_level_and_config_progress(seed, level, config, |_, _| {})
+    }
+
+    /// Creates a new deterministic world while streaming progress `(completed_steps, total_steps)`
+    /// during the optional 60 Myr mature backend tectonic warmup.
+    pub fn with_level_and_config_progress<F>(
+        seed: u64,
+        level: u8,
+        config: TectonicConfig,
+        on_progress: F,
+    ) -> Self
+    where
+        F: FnMut(u32, u32),
+    {
+        Self::with_full_config_progress(
+            seed,
+            level,
+            config,
+            ClimateConfig::default(),
+            HydrologyConfig::default(),
+            on_progress,
+        )
+    }
+
+    /// Creates a new deterministic world with full tectonics, climate, and hydrology configs,
+    /// streaming `(completed_steps, total_steps)` during the 60 Myr mature tectonic warmup
+    /// and running Climate + Hydrology strictly once at the end.
+    pub fn with_full_config_progress<F>(
+        seed: u64,
+        level: u8,
+        config: TectonicConfig,
+        climate_config: ClimateConfig,
+        hydrology_config: HydrologyConfig,
+        mut on_progress: F,
+    ) -> Self
+    where
+        F: FnMut(u32, u32),
+    {
         let mut physical = PhysicalPlanet::new(level, seed);
-        let tectonics = initialize_tectonics(&mut physical, seed, config);
+        let mut tectonics = initialize_tectonics(&mut physical, seed, config);
+
+        // In Mature mode, advance 60 Myr of gentle pure-tectonics ticks (24 * 2.5 Myr)
+        // before running Climate + Hydrology once — matching manual Play quality out of the box!
+        if config.start_mode == WorldStartMode::Mature60Myr {
+            for step_idx in 0..MATURE_WARMUP_STEPS {
+                step_tectonics(&mut physical, &mut tectonics, seed, MATURE_WARMUP_DT_MYR);
+                on_progress(step_idx + 1, MATURE_WARMUP_STEPS);
+            }
+        }
+
         let tectonic_elevation = physical.elevation.clone();
         let vertex_count = physical.positions.len();
 
@@ -74,9 +129,9 @@ impl World {
             tectonics,
             tectonic_elevation,
             overrides: OverrideLayer::new(vertex_count),
-            climate_config: ClimateConfig::default(),
+            climate_config,
             climate_diag: ClimateDiagnostics::default(),
-            hydrology_config: HydrologyConfig::default(),
+            hydrology_config,
             hydrology: HydrologyData::default(),
             labels: Vec::new(),
             political: None,
@@ -176,21 +231,23 @@ impl World {
         }
     }
 
-    /// Subdivides a Level-6 planet to **Level 7 (`163,842` vertices, ~50 km spacing)**,
-    /// freezing tectonics, interpolating elevation + overrides + locks + plates with subtle
-    /// high-frequency topographic detail, and re-running Climate & Two-Pass Hydrology!
+    /// Subdivides the planet by one icosphere level (up to `MAX_SUBDIVISION_LEVEL = 9`:
+    /// L7 `163k` -> L8 `655k` -> L9 `2.62M` vertices), freezing tectonics, applying Loop
+    /// smoothing + scale-aware coherent topographic detail, preserving existing rivers
+    /// adjusted onto the new coastlines, and refreshing Climate, Hydrology & Labels.
     ///
-    /// Returns `true` if subdivision occurred (`false` if already >= Level 7).
+    /// Returns `true` if subdivision occurred (`false` if already >= `MAX_SUBDIVISION_LEVEL`).
     pub fn subdivide_to_high_res(&mut self) -> bool {
-        if self.physical.level >= HIGH_RES_SUBDIVISION_LEVEL {
+        if self.physical.level >= MAX_SUBDIVISION_LEVEL {
             return false;
         }
+        let target_level = self.physical.level + 1;
 
-        // Preserve the exact pre-subdivision river network so subdividing to Level 7 refines
-        // coastlines and lakes while keeping your rivers intact (adjusted to the new shores!).
+        // Preserve the exact pre-subdivision river network so subdividing refines
+        // coastlines and lakes while keeping existing rivers intact (adjusted to the new shores!).
         let prev_rivers = self.hydrology.rivers.clone();
 
-        // Freeze tectonics first so Level-7 stays crisp for high-res sculpting, rivers & borders.
+        // Freeze tectonics first so high-res levels stay crisp for sculpting, rivers & final export.
         self.tectonics.frozen = true;
         self.tectonics.status = WilsonStatus::Frozen;
         for plate in &mut self.tectonics.plates {
@@ -294,14 +351,22 @@ impl World {
             });
             next_crust_age.push(0.5 * (self.physical.crust_age[ia] + self.physical.crust_age[ib]));
         }
+        // Release edge lookup table early to keep peak RAM lower during L8 -> L9 subdivision.
+        drop(edge_opposites);
 
         // Step C: Apply ONE continuous, geographically modulated coherent 3D fBm detail field
-        // across ALL unlocked Level-7 vertices (zero alternating saw-tooth spikes!):
+        // across ALL unlocked vertices (zero alternating saw-tooth spikes!):
         // - Equatorial / low-latitude passive coasts stay predominantly smooth & sweeping
         //   (with regional variation so some stretches have gentle bays/headlands).
         // - High-latitude fjord zones (|lat| > 47°) and steep active mountain coasts gain natural
         //   multi-vertex rocky indentation.
-        let detail_seed = self.seed ^ 0x47E7_7777_9E37_79B9;
+        // - Higher levels (L8, L9) double spatial frequency and taper amplitude so shorelines
+        //   grow crisper and smoother rather than noisier.
+        let level_steps = (target_level as i32 - 7).max(0);
+        let freq_mult = 2.0_f32.powi(level_steps);
+        let amp_scale = 0.54_f32.powi(level_steps);
+        let detail_seed =
+            self.seed ^ 0x47E7_7777_9E37_79B9 ^ ((target_level as u64).wrapping_mul(0x9E37_79B9));
         let region_seed = self.seed ^ 0xA1B2_C3D4_E5F6_0123;
         for i in 0..new_len {
             if next_locked[i] {
@@ -316,9 +381,9 @@ impl World {
             let roughness =
                 (0.08 + 0.32 * region_var * region_var + 0.42 * fjord_lat + 0.26 * steepness)
                     .clamp(0.08, 1.0);
-            let detail_wave = coherent_sphere_fbm(p, 26.0, detail_seed) * 0.68
-                + coherent_sphere_fbm(p, 48.0, detail_seed ^ 0x55AA_9933) * 0.32;
-            let amp = (local_relief[i] * 0.075 + 42.0).min(135.0) * roughness;
+            let detail_wave = coherent_sphere_fbm(p, 26.0 * freq_mult, detail_seed) * 0.68
+                + coherent_sphere_fbm(p, 48.0 * freq_mult, detail_seed ^ 0x55AA_9933) * 0.32;
+            let amp = (local_relief[i] * 0.075 + 42.0).min(135.0) * roughness * amp_scale;
 
             let refined = (next_tect_elev[i] + detail_wave * amp).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
             next_tect_elev[i] = refined;
@@ -606,11 +671,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn world_initializes_level_6_soa_consistently() {
+    fn world_initializes_default_level_7_mature_soa_consistently() {
         let world = World::new(42);
         let n = world.physical.positions.len();
-        assert_eq!(world.physical.level, 6);
-        assert_eq!(n, 40_962);
+        assert_eq!(world.physical.level, DEFAULT_SUBDIVISION_LEVEL);
+        assert_eq!(n, 163_842);
+        assert!(
+            (world.physical.age_myr - 60.0).abs() < 1e-2,
+            "Expected 60 Myr mature tectonic warmup, got {} Myr",
+            world.physical.age_myr
+        );
         assert_eq!(world.physical.neighbors.len(), n);
         assert_eq!(world.physical.elevation.len(), n);
         assert_eq!(world.physical.plate_id.len(), n);
@@ -623,7 +693,7 @@ mod tests {
 
     #[test]
     fn hybrid_brush_overrides_are_non_destructive() {
-        let mut world = World::with_level(1234, 4);
+        let mut world = World::with_level_and_config(1234, 4, TectonicConfig::fresh());
         let original_tect = world.tectonic_elevation.clone();
 
         let target = world.physical.positions[0];
@@ -640,11 +710,12 @@ mod tests {
     }
 
     #[test]
-    fn subdivide_to_high_res_reaches_exact_level_7_counts() {
-        let mut world = World::with_level(5678, 6);
+    fn subdivide_to_high_res_progresses_l6_to_l7_to_l8() {
+        let mut world = World::with_level_and_config(5678, 6, TectonicConfig::fresh());
         assert_eq!(world.physical.positions.len(), 40_962);
         let prev_river_count = world.hydrology.rivers.len();
         assert!(prev_river_count > 0);
+
         assert!(world.subdivide_to_high_res());
         assert_eq!(world.physical.level, 7);
         assert_eq!(world.physical.positions.len(), 163_842);
@@ -654,6 +725,14 @@ mod tests {
         // Rivers are preserved and adjusted to Level-7 shorelines rather than regenerated from scratch.
         assert!(world.hydrology.rivers.len() <= prev_river_count);
         assert!(world.hydrology.rivers.len() >= prev_river_count * 7 / 10);
+
+        let l7_rivers = world.hydrology.rivers.len();
+        assert!(world.subdivide_to_high_res());
+        assert_eq!(world.physical.level, 8);
+        assert_eq!(world.physical.positions.len(), 655_362);
+        assert_eq!(world.physical.triangles.len(), 1_310_720);
+        assert_eq!(world.overrides.elevation_deltas.len(), 655_362);
+        assert!(world.hydrology.rivers.len() >= l7_rivers * 7 / 10);
     }
 
     #[test]

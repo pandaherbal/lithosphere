@@ -116,6 +116,29 @@ impl WilsonStatus {
     }
 }
 
+/// Starting geological history mode when generating or randomizing a planet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorldStartMode {
+    /// Starts fresh at `0.0 Myr` with dispersed proto-continents (fastest seed browsing).
+    Fresh0Myr,
+    /// Starts from the exact same dispersed continents as `Fresh (0 Myr)` and pre-simulates
+    /// `60 Myr` of gentle tectonic drift in the backend so realistic mountain ranges, trenches,
+    /// and volcanic arcs are already formed out of the box!
+    #[default]
+    Mature60Myr,
+}
+
+impl WorldStartMode {
+    pub const ALL: [Self; 2] = [Self::Mature60Myr, Self::Fresh0Myr];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fresh0Myr => "Fresh (0 Myr)",
+            Self::Mature60Myr => "Mature (60 Myr)",
+        }
+    }
+}
+
 /// User-configurable tectonics generation and stepping parameters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TectonicConfig {
@@ -125,6 +148,9 @@ pub struct TectonicConfig {
     pub continental_ratio: f32,
     /// Simulation time step per tick in millions of years (0.5..=5.0 Myr, default 2.0 Myr).
     pub dt_myr: f32,
+    /// Starting tectonic history (`Mature60Myr` default or `Fresh0Myr`).
+    #[serde(default)]
+    pub start_mode: WorldStartMode,
 }
 
 impl Default for TectonicConfig {
@@ -133,6 +159,17 @@ impl Default for TectonicConfig {
             plate_count: 18,
             continental_ratio: 0.32,
             dt_myr: 2.0,
+            start_mode: WorldStartMode::Mature60Myr,
+        }
+    }
+}
+
+impl TectonicConfig {
+    /// Returns default tectonics starting fresh at `0.0 Myr` without backend warmup.
+    pub fn fresh() -> Self {
+        Self {
+            start_mode: WorldStartMode::Fresh0Myr,
+            ..Self::default()
         }
     }
 }
@@ -312,7 +349,8 @@ pub fn initialize_tectonics(
         .collect();
     planet.plate_id = plate_ids;
 
-    // 3. Seed realistic continental landmasses (~30–35% area) anchored on craton nuclei.
+    // 3. Seed realistic continental landmasses (~30–35% area) from dispersed craton nuclei
+    //    across the major plates (used by both `Fresh0Myr` and `Mature60Myr`!).
     let craton_count = (major_count + 2).min(plate_count);
     let mut craton_centers = Vec::with_capacity(craton_count);
     for plate in plates.iter().take(craton_count) {
@@ -341,7 +379,7 @@ pub fn initialize_tectonics(
                 .fold(f32::NEG_INFINITY, f32::max);
             let macro_noise = fbm3(pw * 1.9, cont_seed.wrapping_add(17), 4);
             let detail_noise = fbm3(p * 6.0, cont_seed.wrapping_add(53), 3);
-            nearest_craton * 0.65 + macro_noise * 0.42 + detail_noise * 0.14
+            nearest_craton * 0.65 + macro_noise * 0.38 + detail_noise * 0.14
         })
         .collect();
 
@@ -351,7 +389,10 @@ pub fn initialize_tectonics(
     let thresh_idx = ((1.0 - ratio) * (n as f32 - 1.0)).round() as usize;
     let cont_threshold = sorted_scores[thresh_idx.min(n - 1)];
 
-    let boundary_dist = compute_boundary_hops(&planet.plate_id, &planet.neighbors, 16);
+    let linear_scale: u8 = 1u8 << (planet.level.saturating_sub(6).min(3));
+    let max_b_hops = (16u16 * linear_scale as u16).min(64) as u8;
+    let boundary_dist = compute_boundary_hops(&planet.plate_id, &planet.neighbors, max_b_hops);
+    let hop_denom = (14.0 * linear_scale as f32).max(14.0);
 
     let elev_seed = seed.wrapping_add(997);
     let mut crust_type = vec![CrustType::Oceanic; n];
@@ -374,7 +415,7 @@ pub fn initialize_tectonics(
                 *elev = (90.0 + margin.powf(0.85) * 2600.0 + fine * 260.0).clamp(40.0, 2600.0);
             } else {
                 *ct = CrustType::Oceanic;
-                let hop_frac = (boundary_dist[i] as f32 / 14.0).clamp(0.0, 1.0);
+                let hop_frac = (boundary_dist[i] as f32 / hop_denom).clamp(0.0, 1.0);
                 let ocean_age = (6.0 + hop_frac * 125.0 + fine * 18.0).clamp(2.0, 160.0);
                 *age = ocean_age;
                 let base_depth = oceanic_subsidence_depth(ocean_age);
@@ -403,6 +444,8 @@ pub fn initialize_tectonics(
     }
 
     // 4. Seed 7 fixed deep-mantle hotspots distributed across the sphere.
+    //    Compact plume footprints (~110–180 km radius) create realistic volcanic island chains
+    //    (Hawaii/Azores) on ocean crust and modest volcanic plateaus on land — never giant circular blobs.
     let mut hotspots = Vec::with_capacity(7);
     for k in 0..7 {
         let y: f32 = rng.random_range(-0.85..=0.85);
@@ -410,8 +453,8 @@ pub fn initialize_tectonics(
         let phi = (k as f32 / 7.0) * 2.0 * PI + rng.random_range(-0.35_f32..=0.35);
         hotspots.push(MantleHotspot {
             position: Vec3::new(r * phi.cos(), y, r * phi.sin()).normalize(),
-            radius_rad: rng.random_range(0.042..=0.068),
-            strength_m_per_myr: rng.random_range(140.0..=240.0),
+            radius_rad: rng.random_range(0.017..=0.028),
+            strength_m_per_myr: rng.random_range(65.0..=115.0),
         });
     }
 
@@ -491,8 +534,9 @@ pub fn step_tectonics(
                     relax_ocean
                 };
                 cell.elevation = (z + (target - z) * rate).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
-            } else if cell.elevation > 5600.0 {
-                cell.elevation -= (cell.elevation - 5600.0) * relax_peak;
+            } else if cell.elevation > 4800.0 {
+                // Gravitational collapse & alpine erosion softly relax extreme high-altitude plateaus.
+                cell.elevation -= (cell.elevation - 4800.0) * (relax_peak * 1.35);
             } else if cell.elevation < -450.0 {
                 cell.elevation += (-450.0 - cell.elevation) * relax_shelf;
             }
@@ -617,7 +661,9 @@ pub fn step_tectonics(
                     .cross(pos)
                     .length();
                 let intensity = (rel_speed / 0.0045).clamp(0.25, 2.0) * (dt / 5.0);
-                let rough = 0.80 + 0.40 * fbm3(pos * 10.0, noise_seed, 2).abs();
+                // Ridged multifractal modulation carves sharp folded mountain crests instead of smooth domes.
+                let ridge = (1.0 - fbm3(pos * 13.0, noise_seed, 3).abs()).clamp(0.0, 1.0);
+                let rough = 0.50 + 0.95 * ridge * ridge;
 
                 match (a.cell.crust_type(), b.cell.crust_type()) {
                     // Continental vs. Continental -> Himalayan orogeny + collision damping!
@@ -811,7 +857,8 @@ pub fn step_tectonics(
 
             if conv > 0.0003 {
                 let norm = (conv / 0.0045).clamp(0.15, 2.0) * (dt / 5.0);
-                let rough = 0.78 + 0.44 * fbm3(pos_i * 11.0, noise_seed, 2).abs();
+                let ridge = (1.0 - fbm3(pos_i * 13.0, noise_seed, 3).abs()).clamp(0.0, 1.0);
+                let rough = 0.50 + 0.95 * ridge * ridge;
 
                 match (crust_i, crust_j) {
                     (CrustType::Continental, CrustType::Continental) => {
@@ -881,7 +928,9 @@ pub fn step_tectonics(
     }
 
     // 6. Apply fixed deep-mantle hotspots directly into the riding plate's reference crust!
-    //    Volcanic islands naturally drift away as rigid chains as the plate rotates over the plume.
+    //    - Oceanic crust: builds compact volcanic island chains (capped at ~2,200 m).
+    //    - Continental crust: builds organic volcanic plateaus/calderas (capped at ~2,600 m) so
+    //      plumes never inflate giant circular 9,000 m snow domes!
     for hotspot in &state.hotspots {
         let cos_limit = (hotspot.radius_rad * 2.2).cos();
         let inv_sigma2 = 1.0 / (hotspot.radius_rad * hotspot.radius_rad).max(1e-5);
@@ -895,27 +944,43 @@ pub fn step_tectonics(
                 let ang = dot.clamp(-1.0, 1.0).acos();
                 let falloff = (-0.5 * ang * ang * inv_sigma2).exp();
                 if falloff > 0.05 {
-                    let mut boost = hotspot.strength_m_per_myr * dt * falloff;
-                    if next_crust_type[i] == CrustType::Oceanic {
-                        let cur_z = state.plates[pidx].cells[next_ref_idx[i] as usize].elevation;
-                        if cur_z + boost > 2800.0 {
-                            boost = (2800.0 - cur_z).max(0.0);
-                        }
+                    let cur_z = state.plates[pidx].cells[next_ref_idx[i] as usize].elevation;
+                    let crag = 0.55 + 0.45 * (1.0 - fbm3(planet.positions[i] * 18.0, noise_seed, 2).abs());
+                    let (raw_boost, cap_m) = if next_crust_type[i] == CrustType::Oceanic {
+                        (hotspot.strength_m_per_myr * dt * falloff * crag, 2200.0)
+                    } else {
+                        (hotspot.strength_m_per_myr * dt * falloff * crag * 0.30, 2600.0)
+                    };
+                    let boost = if cur_z < cap_m {
+                        raw_boost.min(cap_m - cur_z)
+                    } else {
+                        0.0
+                    };
+                    if boost > 0.0 {
+                        ref_elev_delta.push((pidx, next_ref_idx[i], boost));
                     }
-                    ref_elev_delta.push((pidx, next_ref_idx[i], boost));
                 }
             }
         }
     }
 
     // Commit subduction erasures and elevation impulses to each plate's reference crust buffer.
+    // Positive tectonic uplift experiences realistic quadratic isostatic resistance above 2,200 m
+    // so chains form jagged 2,500–6,800 m ranges (rare Himalayan crests up to ~7,600 m) without
+    // ever hitting an artificial flat 9,000 m ceiling!
     for (pidx, ref_idx) in subduct_erase {
         state.plates[pidx].cells[ref_idx as usize] = PlateCell::empty();
     }
     for (pidx, ref_idx, dz) in ref_elev_delta {
         let cell = &mut state.plates[pidx].cells[ref_idx as usize];
         if cell.is_occupied() {
-            cell.elevation = (cell.elevation + dz).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
+            let effective_dz = if dz > 0.0 && cell.elevation > 2200.0 {
+                let headroom = ((7600.0 - cell.elevation) / 5400.0).clamp(0.0, 1.0);
+                dz * headroom * headroom
+            } else {
+                dz
+            };
+            cell.elevation = (cell.elevation + effective_dz).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
         }
     }
 
@@ -1280,7 +1345,8 @@ fn rift_supercontinent(
     }
 
     let mut rng = ChaCha8Rng::seed_from_u64(
-        seed ^ ((state.rift_events as u64 + 1) * 0x517C_C1B7_2722_0A95) ^ (plate_id as u64),
+        seed ^ (state.rift_events as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ (plate_id as u64),
     );
     let rand_vec = Vec3::new(
         rng.random_range(-1.0..=1.0),
@@ -1586,7 +1652,7 @@ mod tests {
 
     #[test]
     fn nnr_angular_momentum_conservation_across_steps() {
-        let mut world = World::with_level(2026_0303, 4);
+        let mut world = World::with_level_and_config(2026_0303, 4, TectonicConfig::fresh());
         let total_cells = world.physical.positions.len() as f32;
 
         let initial_net = world.tectonics.net_angular_momentum() / total_cells;
@@ -1610,8 +1676,8 @@ mod tests {
 
     #[test]
     fn tectonics_is_100_percent_deterministic_from_seed() {
-        let mut a = World::with_level(999_123, 4);
-        let mut b = World::with_level(999_123, 4);
+        let mut a = World::with_level_and_config(999_123, 4, TectonicConfig::fresh());
+        let mut b = World::with_level_and_config(999_123, 4, TectonicConfig::fresh());
 
         for _ in 0..8 {
             a.step_tectonics(3.0);
@@ -1627,7 +1693,7 @@ mod tests {
 
     #[test]
     fn rigid_advection_conserves_continental_area_without_smearing() {
-        let mut world = World::with_level(2026_0101, 4);
+        let mut world = World::with_level_and_config(2026_0101, 4, TectonicConfig::fresh());
         let n = world.physical.positions.len();
 
         let initial_cont = world
@@ -1662,7 +1728,7 @@ mod tests {
 
     #[test]
     fn tectonics_produces_realistic_crust_ratio_trenches_and_mountains() {
-        let mut world = World::with_level(4242, 4);
+        let mut world = World::with_level_and_config(4242, 4, TectonicConfig::fresh());
         let n = world.physical.positions.len();
 
         let cont_count = world
@@ -1703,8 +1769,29 @@ mod tests {
     }
 
     #[test]
+    fn mature_60_myr_warmup_builds_mountains_and_trenches() {
+        let a = World::with_level_and_config(2026_060, 4, TectonicConfig::default());
+        let b = World::with_level_and_config(2026_060, 4, TectonicConfig::default());
+
+        assert_eq!(a.physical.elevation, b.physical.elevation);
+        assert_eq!(a.physical.plate_id, b.physical.plate_id);
+        assert!((a.physical.age_myr - 60.0).abs() < 1e-2);
+
+        let min_elev = a.physical.elevation.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_elev = a.physical.elevation.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_elev < -4800.0,
+            "Expected deep ocean trenches after 60 Myr mature warmup, got {min_elev}"
+        );
+        assert!(
+            max_elev > 2400.0,
+            "Expected mature mountain ranges after 60 Myr warmup, got {max_elev}"
+        );
+    }
+
+    #[test]
     fn frozen_tectonics_does_not_mutate_planet() {
-        let mut world = World::with_level(777, 4);
+        let mut world = World::with_level_and_config(777, 4, TectonicConfig::fresh());
         world.tectonics.frozen = true;
         let before = world.physical.elevation.clone();
         world.step_tectonics(5.0);
