@@ -870,46 +870,46 @@ fn satellite_land_albedo(
     let moist = (rain_mm + detail * 95.0 + micro * 35.0) / aridity_ref;
     let warmth = smoothstep(5.0, 23.0, temp_c);
 
-    let hot_desert = srgb_to_lin(0.81, 0.72, 0.52)
-        .lerp(srgb_to_lin(0.74, 0.61, 0.43), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
-    let cool_desert = srgb_to_lin(0.71, 0.66, 0.53)
-        .lerp(srgb_to_lin(0.64, 0.58, 0.46), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
+    let hot_desert = srgb_to_lin(0.80, 0.71, 0.51)
+        .lerp(srgb_to_lin(0.73, 0.60, 0.42), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
+    let cool_desert = srgb_to_lin(0.70, 0.65, 0.52)
+        .lerp(srgb_to_lin(0.63, 0.57, 0.45), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
     let desert_col = cool_desert.lerp(hot_desert, warmth);
 
-    let steppe_col = srgb_to_lin(0.57, 0.60, 0.38)
-        .lerp(srgb_to_lin(0.64, 0.61, 0.35), warmth)
+    let steppe_col = srgb_to_lin(0.55, 0.59, 0.36)
+        .lerp(srgb_to_lin(0.62, 0.60, 0.34), warmth)
         * (0.95 + 0.09 * micro);
-    let temp_forest = srgb_to_lin(0.30, 0.49, 0.21)
-        .lerp(srgb_to_lin(0.46, 0.58, 0.27), (0.48 + 0.42 * detail).clamp(0.0, 1.0))
+    let temp_forest = srgb_to_lin(0.28, 0.48, 0.21)
+        .lerp(srgb_to_lin(0.43, 0.57, 0.26), (0.48 + 0.42 * detail).clamp(0.0, 1.0))
         * (0.94 + 0.10 * micro);
     let rainforest = srgb_to_lin(0.14, 0.36, 0.15)
         .lerp(srgb_to_lin(0.20, 0.42, 0.18), (0.5 + 0.40 * detail).clamp(0.0, 1.0))
         * (0.95 + 0.09 * micro);
 
-    let mut veg = desert_col.lerp(steppe_col, smoothstep(0.45, 0.92, moist));
-    veg = veg.lerp(temp_forest, smoothstep(0.88, 1.48, moist));
-    let tropical_weight = smoothstep(1.55, 2.35, moist) * smoothstep(15.0, 22.0, temp_c);
+    let mut veg = desert_col.lerp(steppe_col, smoothstep(0.38, 0.72, moist));
+    veg = veg.lerp(temp_forest, smoothstep(0.66, 1.12, moist));
+    let tropical_weight = smoothstep(1.35, 2.15, moist) * smoothstep(15.0, 22.0, temp_c);
     veg = veg.lerp(rainforest, tropical_weight);
 
-    let taiga_col = srgb_to_lin(0.21, 0.36, 0.22)
-        .lerp(srgb_to_lin(0.28, 0.41, 0.25), (0.5 + 0.4 * detail).clamp(0.0, 1.0));
-    let tundra_col = srgb_to_lin(0.48, 0.50, 0.39)
-        .lerp(srgb_to_lin(0.55, 0.53, 0.44), (0.5 + 0.4 * detail).clamp(0.0, 1.0));
+    let taiga_col = srgb_to_lin(0.20, 0.35, 0.21)
+        .lerp(srgb_to_lin(0.27, 0.40, 0.24), (0.5 + 0.4 * detail).clamp(0.0, 1.0));
+    let tundra_col = srgb_to_lin(0.47, 0.50, 0.38)
+        .lerp(srgb_to_lin(0.54, 0.52, 0.43), (0.5 + 0.4 * detail).clamp(0.0, 1.0));
     let snow_col = srgb_to_lin(0.92, 0.95, 0.98);
 
-    let taiga_t = smoothstep(6.0, -0.5, temp_c + detail * 1.2) * smoothstep(0.55, 1.05, moist);
+    let taiga_t = smoothstep(6.0, -0.5, temp_c + detail * 1.2) * smoothstep(0.42, 0.85, moist);
     veg = veg.lerp(taiga_col, taiga_t * 0.85);
     let tundra_t = smoothstep(-0.8, -6.8, temp_c + detail * 1.4);
     veg = veg.lerp(tundra_col, tundra_t * 0.88);
 
-    let upland_brown = srgb_to_lin(0.58, 0.50, 0.38)
-        .lerp(srgb_to_lin(0.48, 0.42, 0.35), (0.5 + 0.45 * micro).clamp(0.0, 1.0));
-    let alpine_rock = srgb_to_lin(0.47, 0.43, 0.38)
-        .lerp(srgb_to_lin(0.37, 0.35, 0.33), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
-    let hill_rock = smoothstep(1250.0, 2850.0, elev + detail * 280.0);
-    let steep_rock = smoothstep(0.25, 0.88, slope_norm) * smoothstep(550.0, 1550.0, elev);
-    let rock_blend = (hill_rock * 0.88).max(steep_rock * 0.82).clamp(0.0, 1.0);
-    let rock_col = upland_brown.lerp(alpine_rock, smoothstep(2300.0, 4200.0, elev + micro * 220.0));
+    let upland_brown = srgb_to_lin(0.56, 0.48, 0.36)
+        .lerp(srgb_to_lin(0.46, 0.41, 0.34), (0.5 + 0.45 * micro).clamp(0.0, 1.0));
+    let alpine_rock = srgb_to_lin(0.46, 0.42, 0.37)
+        .lerp(srgb_to_lin(0.36, 0.34, 0.32), (0.5 + 0.45 * detail).clamp(0.0, 1.0));
+    let hill_rock = smoothstep(1900.0, 3550.0, elev + detail * 300.0);
+    let steep_rock = smoothstep(0.34, 0.95, slope_norm) * smoothstep(1050.0, 2100.0, elev);
+    let rock_blend = (hill_rock * 0.88).max(steep_rock * 0.80).clamp(0.0, 1.0);
+    let rock_col = upland_brown.lerp(alpine_rock, smoothstep(2800.0, 4600.0, elev + micro * 220.0));
     let mut col = veg.lerp(rock_col, rock_blend);
 
     let snowline_m = 4650.0

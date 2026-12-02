@@ -553,12 +553,18 @@ pub fn show_viewport_hud(
                         if let Some(hit) = app.cursor_telemetry {
                             let rel_elev = hit.elevation_m - app.sea_level_offset_m;
                             let biome_str = if hit.is_lake && rel_elev <= 0.0 {
-                                format!("Inland Sea · {:.0}m deep", hit.lake_depth_m)
+                                format!(
+                                    "Inland Sea · {:.0}m deep · {:.0} mm/yr",
+                                    hit.lake_depth_m, hit.rainfall_mm
+                                )
                             } else if hit.is_lake {
-                                format!("Lake · {:.0}m deep · {:.0}mm", hit.lake_depth_m, hit.rainfall_mm)
+                                format!(
+                                    "Lake · {:.0}m deep · {:.0} mm/yr",
+                                    hit.lake_depth_m, hit.rainfall_mm
+                                )
                             } else if rel_elev > 0.0 {
                                 format!(
-                                    "{} ({}) · {:.0}mm",
+                                    "{} ({}) · {:.0} mm/yr",
                                     hit.biome.code(),
                                     hit.biome.name(),
                                     hit.rainfall_mm
@@ -569,8 +575,8 @@ pub fn show_viewport_hud(
                                     CrustType::Oceanic => "Ocean",
                                 };
                                 format!(
-                                    "{crust_tag} P{:02} · {:.0} Myr · #{}",
-                                    hit.plate_id, hit.crust_age_myr, hit.vertex_id
+                                    "{crust_tag} P{:02} · {:.0} Myr · {:.0} mm/yr",
+                                    hit.plate_id, hit.crust_age_myr, hit.rainfall_mm
                                 )
                             };
                             (

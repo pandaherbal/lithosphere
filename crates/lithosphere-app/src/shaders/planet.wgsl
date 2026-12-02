@@ -307,43 +307,47 @@ fn satellite_land_albedo(
     let warmth = smoothstep(5.0, 23.0, temp_c);
 
     // 1. Arid desert -> semi-arid steppe/savanna -> lush temperate deciduous forest -> rainforest.
-    let hot_desert = mix(srgb(0.81, 0.72, 0.52), srgb(0.74, 0.61, 0.43), 0.5 + 0.45 * detail);
-    let cool_desert = mix(srgb(0.71, 0.66, 0.53), srgb(0.64, 0.58, 0.46), 0.5 + 0.45 * detail);
+    //    Calibrated to real Earth (Köppen `moist = rain / p_thresh`):
+    //      < 0.50 -> true desert (Sahara/Arabia/Gobi), 0.50..0.84 -> steppe/savanna,
+    //      0.84+  -> lush green temperate broadleaf forest (London/Paris/Berlin ~600 mm/yr!).
+    let hot_desert = mix(srgb(0.80, 0.71, 0.51), srgb(0.73, 0.60, 0.42), 0.5 + 0.45 * detail);
+    let cool_desert = mix(srgb(0.70, 0.65, 0.52), srgb(0.63, 0.57, 0.45), 0.5 + 0.45 * detail);
     let desert_col = mix(cool_desert, hot_desert, warmth);
 
-    let steppe_col = mix(srgb(0.57, 0.60, 0.38), srgb(0.64, 0.61, 0.35), warmth)
+    let steppe_col = mix(srgb(0.55, 0.59, 0.36), srgb(0.62, 0.60, 0.34), warmth)
         * (0.95 + 0.09 * micro);
 
     // Sunlit Western/Central Europe temperate deciduous broadleaf forest & fertile meadows.
-    let temp_forest = mix(srgb(0.30, 0.49, 0.21), srgb(0.46, 0.58, 0.27), 0.48 + 0.42 * detail)
+    let temp_forest = mix(srgb(0.28, 0.48, 0.21), srgb(0.43, 0.57, 0.26), 0.48 + 0.42 * detail)
         * (0.94 + 0.10 * micro);
     let rainforest = mix(srgb(0.14, 0.36, 0.15), srgb(0.20, 0.42, 0.18), 0.5 + 0.40 * detail)
         * (0.95 + 0.09 * micro);
 
-    var veg = mix(desert_col, steppe_col, smoothstep(0.45, 0.92, moist));
-    veg = mix(veg, temp_forest, smoothstep(0.88, 1.48, moist));
-    let tropical_weight = smoothstep(1.55, 2.35, moist) * smoothstep(15.0, 22.0, temp_c);
+    var veg = mix(desert_col, steppe_col, smoothstep(0.38, 0.72, moist));
+    veg = mix(veg, temp_forest, smoothstep(0.66, 1.12, moist));
+    let tropical_weight = smoothstep(1.35, 2.15, moist) * smoothstep(15.0, 22.0, temp_c);
     veg = mix(veg, rainforest, tropical_weight);
 
     // 2. Cold high-latitude zones: Boreal Taiga -> Mossy Tundra -> Polar Ice Cap.
-    let taiga_col = mix(srgb(0.21, 0.36, 0.22), srgb(0.28, 0.41, 0.25), 0.5 + 0.4 * detail);
-    let tundra_col = mix(srgb(0.48, 0.50, 0.39), srgb(0.55, 0.53, 0.44), 0.5 + 0.4 * detail);
+    let taiga_col = mix(srgb(0.20, 0.35, 0.21), srgb(0.27, 0.40, 0.24), 0.5 + 0.4 * detail);
+    let tundra_col = mix(srgb(0.47, 0.50, 0.38), srgb(0.54, 0.52, 0.43), 0.5 + 0.4 * detail);
     let snow_col = srgb(0.92, 0.95, 0.98);
 
-    let taiga_t = smoothstep(6.0, -0.5, temp_c + detail * 1.2) * smoothstep(0.55, 1.05, moist);
+    let taiga_t = smoothstep(6.0, -0.5, temp_c + detail * 1.2) * smoothstep(0.42, 0.85, moist);
     veg = mix(veg, taiga_col, taiga_t * 0.85);
 
     let tundra_t = smoothstep(-0.8, -6.8, temp_c + detail * 1.4);
     veg = mix(veg, tundra_col, tundra_t * 0.88);
 
     // 3. Natural weathered mountain ridges, alpine rock, and crisp crest-hugging snowlines.
-    let upland_brown = mix(srgb(0.58, 0.50, 0.38), srgb(0.48, 0.42, 0.35), 0.5 + 0.45 * micro);
-    let alpine_rock = mix(srgb(0.47, 0.43, 0.38), srgb(0.37, 0.35, 0.33), 0.5 + 0.45 * detail);
+    //    Forested foothills stay lush green up to real alpine timberline (~1,900–3,500 m).
+    let upland_brown = mix(srgb(0.56, 0.48, 0.36), srgb(0.46, 0.41, 0.34), 0.5 + 0.45 * micro);
+    let alpine_rock = mix(srgb(0.46, 0.42, 0.37), srgb(0.36, 0.34, 0.32), 0.5 + 0.45 * detail);
 
-    let hill_rock = smoothstep(1250.0, 2850.0, elev + detail * 280.0);
-    let steep_rock = smoothstep(0.25, 0.88, slope_norm) * smoothstep(550.0, 1550.0, elev);
-    let rock_blend = clamp(max(hill_rock * 0.88, steep_rock * 0.82), 0.0, 1.0);
-    let rock_col = mix(upland_brown, alpine_rock, smoothstep(2300.0, 4200.0, elev + micro * 220.0));
+    let hill_rock = smoothstep(1900.0, 3550.0, elev + detail * 300.0);
+    let steep_rock = smoothstep(0.34, 0.95, slope_norm) * smoothstep(1050.0, 2100.0, elev);
+    let rock_blend = clamp(max(hill_rock * 0.88, steep_rock * 0.80), 0.0, 1.0);
+    let rock_col = mix(upland_brown, alpine_rock, smoothstep(2800.0, 4600.0, elev + micro * 220.0));
     var col = mix(veg, rock_col, rock_blend);
 
     // Latitude-aware alpine snowline + polar ice cap (steep sheer cliffs shed snow cleanly).

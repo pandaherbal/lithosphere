@@ -20,7 +20,8 @@ pub struct CursorTelemetry {
     pub lat_deg: f32,
     /// Longitude in degrees (`-180.0 ..= +180.0`).
     pub lon_deg: f32,
-    /// Nearest icosphere vertex index.
+    /// Nearest icosphere vertex index (used by downstream polity/region inspection).
+    #[allow(dead_code)]
     pub vertex_id: u32,
     /// Sampled elevation in meters at the nearest vertex.
     pub elevation_m: f32,

@@ -291,16 +291,16 @@ pub fn simulate_climate(
         .collect();
 
     // Iteratively advect atmospheric humidity along wind trajectories (scaled cleanly by level
-    // so moisture crosses full continents consistently at L6, L7, L8 & L9).
+    // so ocean moisture crosses full Eurasian-scale continents consistently at L6, L7, L8 & L9).
     let advection_passes = match planet.level {
-        0..=6 => 28usize,
-        7 => 44usize,
-        8 => 56usize,
-        _ => 64usize,
+        0..=6 => 34usize,
+        7 => 60usize,
+        8 => 84usize,
+        _ => 104usize,
     };
-    // Per-hop condensation scales gently by edge length (`1 / 2^(L-6)`) so 1,000 km inland loses
-    // the same physical moisture fraction regardless of vertex spacing.
-    let hop_condense_scale = (1.0 / (level_steps as f32)).powf(0.55);
+    // Per-hop condensation scales strictly inversely with vertex density (`1 / 2^(L-6)`) so
+    // moisture penetration per 1,000 km inland stays physically invariant across L6..L9!
+    let hop_condense_scale = 1.0 / (level_steps as f32);
 
     let mut humidity = vec![0.0_f32; n];
     let mut precip_accum = vec![0.0_f32; n];
@@ -362,19 +362,27 @@ pub fn simulate_climate(
                     elev_i
                 };
                 let rise_km = (elev_i - elev_up) * 0.001;
+                let cont_factor =
+                    (ocean_dist_hops[i] as f32 / (22.0 * level_steps as f32)).clamp(0.0, 1.0);
 
-                // Hadley circulation rainfall bands:
-                // - Wet Equatorial ITCZ (0°..15° -> Amazon, Congo, Borneo/Indonesia rainforests!)
-                // - Dry Subtropical High Belt (19°..35° -> Sahara / Arabia / Outback BWh deserts!)
-                // - Wet Mid-Latitude Storm Tracks (42°..62°)
+                // Hadley circulation rainfall bands (physically asymmetric East vs. West coasts!):
+                // - Wet Equatorial ITCZ (0°..15° -> Amazon, Congo, Maritime Continent rainforests)
+                // - Subtropical High Belt (20°..34°): harsh deserts on cold-current WEST coasts &
+                //   continental interiors (Sahara/Namib/Atacama/Outback), while warm-current EAST
+                //   coasts receive humid subtropical/monsoon rainfall (Florida, S. China, E. Brazil)!
+                // - Wet Mid-Latitude Storm Tracks (38°..62° -> Europe, Eastern NA, East Asia)
                 // - Dry Cold Polar High (70°..90°)
-                let itcz_env = (-((abs_lat / 15.0).powi(2))).exp();
-                let itcz_wet = 1.0 + 1.15 * itcz_env;
-                let subtrop_dry = 1.0 - 0.66 * (-(((abs_lat - 27.0) / 8.5).powi(2))).exp();
-                let storm_env = (-(((abs_lat - 50.0) / 12.5).powi(2))).exp();
-                let storm_track = 1.0 + 0.52 * storm_env;
-                let polar_dry = 1.0 - 0.55 * smoothstep(66.0, 84.0, abs_lat);
-                let band_factor = (itcz_wet * subtrop_dry * storm_track * polar_dry).clamp(0.16, 2.35);
+                let itcz_env = (-((abs_lat / 15.5).powi(2))).exp();
+                let itcz_wet = 1.0 + 1.05 * itcz_env;
+                let warm_east_relief =
+                    smoothstep(-0.2, 2.2, diffused_anomaly[i]) * (1.0 - 0.55 * cont_factor);
+                let subtrop_dry_strength = 0.56 * (1.0 - 0.68 * warm_east_relief);
+                let subtrop_dry =
+                    1.0 - subtrop_dry_strength * (-(((abs_lat - 27.0) / 7.5).powi(2))).exp();
+                let storm_env = (-(((abs_lat - 49.0) / 13.5).powi(2))).exp();
+                let storm_track = 1.0 + 0.58 * storm_env;
+                let polar_dry = 1.0 - 0.50 * smoothstep(68.0, 85.0, abs_lat);
+                let band_factor = (itcz_wet * subtrop_dry * storm_track * polar_dry).clamp(0.22, 2.30);
 
                 // Cold coastal currents suppress convection (Atacama / Namib coastal deserts!).
                 let cold_suppress = if diffused_anomaly[i] < -1.0 {
@@ -386,32 +394,29 @@ pub fn simulate_climate(
                 // Orographic precipitation: air forced upslope condenses heavily, stripping moisture
                 // so the leeward side enters a stark rain shadow!
                 let orographic_dump = if rise_km > 0.05 {
-                    (rise_km * 0.52).clamp(0.0, 0.68)
+                    (rise_km * 0.48).clamp(0.0, 0.65)
                 } else {
                     0.0
                 };
                 let base_condense =
-                    (0.105 * band_factor * cold_suppress * hop_condense_scale).clamp(0.015, 0.36);
-                let rain_frac = (base_condense + orographic_dump).clamp(0.015, 0.78);
+                    (0.095 * band_factor * cold_suppress * hop_condense_scale).clamp(0.008, 0.34);
+                let rain_frac = (base_condense + orographic_dump).clamp(0.008, 0.76);
 
                 let dropped = incoming * rain_frac;
                 // High mountain barriers (> 2000 m) strip & block moisture passage (real rain shadows).
-                let barrier_loss = smoothstep(1800.0, 4800.0, elev_i) * (0.24 * hop_condense_scale);
-                let lowland_factor = 1.0 - smoothstep(1200.0, 3000.0, elev_i);
-                let cont_factor =
-                    (ocean_dist_hops[i] as f32 / (18.0 * level_steps as f32)).clamp(0.0, 1.0);
+                let barrier_loss = smoothstep(1800.0, 4800.0, elev_i) * (0.26 * hop_condense_scale);
+                let lowland_factor = 1.0 - smoothstep(1400.0, 3200.0, elev_i);
                 // Equatorial ITCZ convergence & rainforest canopy evapotranspiration ("flying rivers").
                 let canopy_recycle = dropped * (0.64 * itcz_env * lowland_factor * cold_suppress);
                 let itcz_conv_recharge =
-                    0.085 * hop_condense_scale * itcz_env * lowland_factor * cold_suppress;
-                // Mid-latitude baroclinic storm tracks & temperate broadleaf forest evapotranspiration:
-                // carries Atlantic/Pacific moisture across Western & Central European-scale plains
-                // (`Cfb`/`Dfb` deciduous forests) while still tapering into Central Asian steppe
-                // (`BSk`) deep inland (`cont_factor -> 1`) or behind mountain rain shadows!
-                let ocean_prox = 1.0 - 0.62 * cont_factor;
+                    0.080 * hop_condense_scale * itcz_env * lowland_factor * cold_suppress;
+                // Mid-latitude baroclinic storm tracks & temperate forest/soil evapotranspiration:
+                // sustains Western & Central Europe, Eastern NA, and Siberia forests while still
+                // tapering into Central Asian steppe (`BSk`) deep inland or behind mountain ranges!
+                let ocean_prox = 1.0 - 0.55 * cont_factor;
                 let temperate_recycle =
-                    dropped * (0.58 * storm_env * lowland_factor * ocean_prox * cold_suppress);
-                let storm_recharge = 0.052
+                    dropped * (0.60 * storm_env * lowland_factor * ocean_prox * cold_suppress);
+                let storm_recharge = 0.058
                     * hop_condense_scale
                     * storm_env
                     * lowland_factor
@@ -426,7 +431,7 @@ pub fn simulate_climate(
                 // Convert condensed moisture fraction into annual rainfall (mm/yr), rescaled back
                 // by `1 / hop_condense_scale` so annual mm/yr stays invariant across L6..L9!
                 let rain_mm =
-                    (dropped / hop_condense_scale) * 10_600.0 * band_factor.sqrt() * cold_suppress;
+                    (dropped / hop_condense_scale) * 11_400.0 * band_factor.powf(0.35) * cold_suppress;
                 (remaining_h, rain_mm)
             })
             .collect();
@@ -651,6 +656,8 @@ mod tests {
         let mut eq_rainforest_or_monsoon = 0usize;
         let mut eq_desert = 0usize;
 
+        let mut total_land = 0usize;
+        let mut total_desert = 0usize;
         let mut temp_land = 0usize;
         let mut temp_forest = 0usize;
         let mut temp_desert = 0usize;
@@ -661,16 +668,21 @@ mod tests {
             if world.physical.elevation[i] <= 0.0 {
                 continue;
             }
+            total_land += 1;
+            let b = KoppenBiome::from_id(world.physical.biome[i]);
+            if matches!(b, KoppenBiome::BWh | KoppenBiome::BWk) {
+                total_desert += 1;
+            }
             if abs_lat <= 14.0 {
                 eq_land += 1;
-                match KoppenBiome::from_id(world.physical.biome[i]) {
+                match b {
                     KoppenBiome::Af | KoppenBiome::Am => eq_rainforest_or_monsoon += 1,
                     KoppenBiome::BWh => eq_desert += 1,
                     _ => {}
                 }
             } else if (36.0..=60.0).contains(&abs_lat) {
                 temp_land += 1;
-                match KoppenBiome::from_id(world.physical.biome[i]) {
+                match b {
                     KoppenBiome::Cfb
                     | KoppenBiome::Cfa
                     | KoppenBiome::Csa
@@ -694,6 +706,12 @@ mod tests {
             temp_forest > temp_desert,
             "Mid-latitude belt (36°–60°) should produce abundant Europe-style temperate/continental forests \
              (temp_land={temp_land}, forest={temp_forest}, desert={temp_desert})"
+        );
+        let desert_frac = total_desert as f32 / total_land.max(1) as f32;
+        assert!(
+            desert_frac <= 0.28,
+            "Global desert fraction should stay Earth-like (<= 28%), got {:.1}% ({total_desert}/{total_land})",
+            desert_frac * 100.0
         );
     }
 }
