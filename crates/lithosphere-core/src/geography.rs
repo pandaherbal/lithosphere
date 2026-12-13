@@ -7,6 +7,7 @@
 
 use crate::hydrology::HydrologyData;
 use crate::sphere::{NO_NEIGHBOR, vec3_to_lat_lon};
+use crate::tectonics::{Volcano, VolcanoKind};
 use crate::world::PhysicalPlanet;
 use glam::Vec3;
 use rand::RngExt;
@@ -22,6 +23,7 @@ pub enum LabelCategory {
     Continent,
     SeaOrLake,
     River,
+    Volcano,
     Country,
     City,
 }
@@ -33,6 +35,7 @@ impl LabelCategory {
             Self::Continent => "Continents",
             Self::SeaOrLake => "Seas & Lakes",
             Self::River => "Rivers",
+            Self::Volcano => "Volcanoes",
             Self::Country => "Countries",
             Self::City => "Cities",
         }
@@ -59,6 +62,7 @@ pub struct MapLabel {
 pub fn extract_physical_labels(
     planet: &PhysicalPlanet,
     hydrology: &HydrologyData,
+    volcanoes: &[Volcano],
     sea_level: f32,
     seed: u64,
 ) -> Vec<MapLabel> {
@@ -265,6 +269,42 @@ pub fn extract_physical_labels(
         river_count += 1;
     }
 
+    // ------------------------------------------------------------------------
+    // 5. Volcanic Mountains (Stratovolcanoes, Shield Volcanoes & Calderas)
+    // ------------------------------------------------------------------------
+    let mut sorted_volcanoes: Vec<&Volcano> = volcanoes
+        .iter()
+        .filter(|v| v.peak_elevation_m > sea_level + 120.0)
+        .collect();
+    sorted_volcanoes.sort_by(|a, b| {
+        b.peak_elevation_m
+            .total_cmp(&a.peak_elevation_m)
+            .then_with(|| a.pos.x.total_cmp(&b.pos.x))
+    });
+
+    for v in sorted_volcanoes.into_iter().take(28) {
+        let (lat_rad, lon_rad) = vec3_to_lat_lon(v.pos);
+        let base = generate_unique_name(&mut rng, &mut used_names, NameStyle::Volcano);
+        let text = match v.kind {
+            VolcanoKind::Caldera => format!("{base} Caldera"),
+            VolcanoKind::Stratovolcano | VolcanoKind::ShieldVolcano => format!("Mt. {base}"),
+        };
+        let min_zoom = if v.peak_elevation_m >= 3800.0 {
+            1.75
+        } else {
+            2.35
+        };
+        labels.push(MapLabel {
+            text,
+            category: LabelCategory::Volcano,
+            pos: v.pos,
+            lat_rad,
+            lon_rad,
+            priority: 340.0 + (v.peak_elevation_m / 40.0).clamp(0.0, 220.0),
+            min_zoom,
+        });
+    }
+
     // Deterministic priority-first ordering for fast 2D collision culling.
     labels.sort_by(|a, b| {
         b.priority
@@ -375,6 +415,7 @@ enum NameStyle {
     Ocean,
     Lake,
     River,
+    Volcano,
 }
 
 fn generate_unique_name(
@@ -441,6 +482,25 @@ fn generate_unique_name(
                     format!("{a}{c}")
                 }
             }
+            NameStyle::Volcano => {
+                const ONSETS_VOLC: &[&str] = &[
+                    "Ash", "Cal", "Cor", "Drak", "Et", "Fu", "Hek", "Kal", "Kar", "Kil", "Krak",
+                    "Mag", "Mor", "Ny", "Or", "Pel", "Pyr", "Ran", "Sak", "Sol", "Stav", "Sur",
+                    "Tamb", "Teb", "Ves", "Vul",
+                ];
+                const ENDS_VOLC: &[&str] = &[
+                    "a", "an", "ar", "at", "en", "er", "ia", "in", "is", "o", "on", "or", "os",
+                    "ra", "ta", "un", "us",
+                ];
+                let a = ONSETS_VOLC[rng.random_range(0..ONSETS_VOLC.len())];
+                let c = ENDS_VOLC[rng.random_range(0..ENDS_VOLC.len())];
+                if rng.random_bool(0.35) {
+                    let b = MIDS_CONT[rng.random_range(0..MIDS_CONT.len())];
+                    format!("{a}{b}{c}")
+                } else {
+                    format!("{a}{c}")
+                }
+            }
         };
         if used.insert(candidate.clone()) {
             return candidate;
@@ -472,8 +532,10 @@ mod tests {
         let has_ocean = w1.labels.iter().any(|l| l.category == LabelCategory::Ocean);
         let has_cont = w1.labels.iter().any(|l| l.category == LabelCategory::Continent);
         let has_river = w1.labels.iter().any(|l| l.category == LabelCategory::River);
+        let has_volcano = w1.labels.iter().any(|l| l.category == LabelCategory::Volcano);
         assert!(has_ocean, "Expected at least one Ocean label");
         assert!(has_cont, "Expected at least one Continent label");
         assert!(has_river, "Expected at least one River label");
+        assert!(has_volcano, "Expected at least one Volcano label");
     }
 }

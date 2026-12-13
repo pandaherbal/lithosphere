@@ -1,14 +1,15 @@
-//! Stage 2 Inspector: Hybrid Paint Brushes (`OverrideLayer`), Climate, Two-Pass Hydrology
-//! (lakes, erosion, meandering vector rivers), and optional Level-7 high-res subdivision.
+//! Workspace 2 (`Sculpt`) and Workspace 3 (`Climate`):
+//! Cleanly separated so sculpting brushes and climate/river controls each have a focused home.
 
-use crate::app::LithosphereApp;
-use crate::ui::{ThemePalette, inspector_card, ochre_action_button, toggle_chip};
+use crate::app::{LithosphereApp, ScientificOverlay, VisualMode};
+use crate::ui::{ThemePalette, inspector_card, metric_row, ochre_action_button, toggle_chip};
 use eframe::egui;
 use lithosphere_core::PaintBrushTool;
 
-pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) {
-    // Card 1: Non-Destructive Hybrid Paint Brushes (Section 4.2).
-    inspector_card(ui, palette, "Hybrid Terrain Brushes", |ui| {
+/// Workspace 2: Interactive Non-Destructive Terrain Sculpting (`OverrideLayer`).
+pub fn show_sculpt(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) {
+    // Card 1: Brush Mode Selector
+    inspector_card(ui, palette, "Brush Tool", |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::new(5.0, 5.0);
             for tool in PaintBrushTool::ALL {
@@ -18,54 +19,122 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
             }
         });
 
-        if app.brush_tool.is_paint_mode() {
-            ui.add_space(6.0);
-            ui.label("Brush Radius");
+        ui.add_space(6.0);
+        let hint = match app.brush_tool {
+            PaintBrushTool::Navigate => {
+                "Camera navigation mode. Left-drag orbits or pans; pick a brush above to sculpt."
+            }
+            PaintBrushTool::Raise => {
+                "Lifts land and builds mountain ridges. Left-drag paints; right-drag orbits."
+            }
+            PaintBrushTool::Lower => {
+                "Carves valleys, seas, and ocean basins. Left-drag paints; right-drag orbits."
+            }
+            PaintBrushTool::Flatten => {
+                "Levels terrain toward the elevation where your stroke begins (great for plateaus)."
+            }
+            PaintBrushTool::Smooth => {
+                "Softens jagged slopes and sharp elevation transitions."
+            }
+            PaintBrushTool::LockRegion => {
+                "Protects hand-crafted cells from hydraulic erosion during climate rebuilds."
+            }
+            PaintBrushTool::UnlockRegion => {
+                "Removes erosion protection from locked cells."
+            }
+        };
+        ui.label(
+            egui::RichText::new(hint)
+                .size(10.5)
+                .color(palette.secondary_text),
+        );
+    });
+
+    ui.add_space(8.0);
+
+    // Card 2: Brush Settings
+    inspector_card(ui, palette, "Brush Settings", |ui| {
+        let painting = app.brush_tool.is_paint_mode();
+        ui.add_enabled_ui(painting, |ui| {
+            ui.label("Radius");
             ui.add(
                 egui::Slider::new(&mut app.brush_radius_deg, 1.5..=18.0)
                     .fixed_decimals(1)
                     .suffix(" deg"),
             );
 
-            ui.add_space(3.0);
-            ui.label("Brush Strength");
-            ui.add(egui::Slider::new(&mut app.brush_strength, 0.1..=1.0).fixed_decimals(2));
-
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Left-drag: Paint  |  Right-drag: Orbit/Pan  |  Esc: Navigate")
-                    .size(10.0)
-                    .color(palette.secondary_text),
-            );
-        }
+            ui.label("Strength");
+            ui.add(egui::Slider::new(&mut app.brush_strength, 0.1..=1.0).fixed_decimals(2));
+        });
 
-        let edited = app.world.overrides.edited_cell_count();
-        let locked = app.world.overrides.locked_cell_count();
-        if edited > 0 || locked > 0 {
+        if painting {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{edited} edited · {locked} locked"))
-                        .monospace()
-                        .size(10.5)
-                        .color(palette.secondary_text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if toggle_chip(ui, palette, "Clear", false)
-                        .on_hover_text("Reset all manual terrain overrides & erosion locks")
-                        .clicked()
-                    {
-                        app.clear_terrain_overrides();
-                    }
-                });
-            });
+            if toggle_chip(ui, palette, "Return to Navigate (Esc)", false).clicked() {
+                app.brush_tool = PaintBrushTool::Navigate;
+            }
         }
     });
 
     ui.add_space(8.0);
 
-    // Card 2: Climate & Two-Pass Hydrology (expensive sliders run on `drag_stopped()` — Section 8).
-    inspector_card(ui, palette, "Climate & Hydrology", |ui| {
+    // Card 3: Surgical Sawtooth Coastline & Ridge Polish (non-destructive Taubin pass)
+    inspector_card(ui, palette, "Coastline & Ridge Polish", |ui| {
+        ui.label(
+            egui::RichText::new(
+                "Detects and smooths only 60° sawtooth zigzags and sheer coastal cliffs without shrinking islands or touching flat land.",
+            )
+            .size(10.5)
+            .color(palette.secondary_text),
+        );
+        ui.add_space(6.0);
+        ui.add_enabled_ui(!app.worker_busy, |ui| {
+            if ochre_action_button(ui, palette, "Smooth Sawtooth")
+                .on_hover_text(
+                    "Applies volume-preserving Taubin smoothing strictly to sawtooth coastlines & sharp ridges (repeatable, non-destructive)",
+                )
+                .clicked()
+            {
+                app.smooth_sawtooth_coastlines();
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Card 4: Non-Destructive Override Layer Summary
+    inspector_card(ui, palette, "Manual Overrides", |ui| {
+        let edited = app.world.overrides.edited_cell_count();
+        let locked = app.world.overrides.locked_cell_count();
+
+        metric_row(ui, palette, "Edited Cells", &format!("{edited}"));
+        metric_row(ui, palette, "Erosion-Locked Cells", &format!("{locked}"));
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Sculpt edits are stored in a non-destructive layer. Climate and rivers update automatically when you release a stroke.",
+            )
+            .size(10.5)
+            .color(palette.secondary_text),
+        );
+
+        if edited > 0 || locked > 0 {
+            ui.add_space(6.0);
+            if toggle_chip(ui, palette, "Clear All Sculpt Edits", false)
+                .on_hover_text("Reset all manual terrain overrides & erosion locks")
+                .clicked()
+            {
+                app.clear_terrain_overrides();
+            }
+        }
+    });
+}
+
+/// Workspace 3: Atmosphere, Sea Level, Biomes & Two-Pass Hydrology.
+pub fn show_climate(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) {
+    // Card 1: Climate & Hydrology Parameters
+    inspector_card(ui, palette, "Climate & Water", |ui| {
         ui.label("Atmospheric Moisture");
         let moist_resp = ui.add(
             egui::Slider::new(&mut app.moisture_setting, 0.5..=1.5).fixed_decimals(2),
@@ -95,131 +164,80 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
         }
 
         ui.add_space(6.0);
-        ui.checkbox(&mut app.show_rivers, "Render Vector Rivers");
-
-        ui.add_space(6.0);
-        if toggle_chip(ui, palette, "Reset to Default", false)
-            .on_hover_text("Restore default moisture (1.00), erosion (0.45), sea level (0 m) & brush settings")
-            .clicked()
-        {
-            app.reset_climate_hydrology_to_default();
-        }
-    });
-
-    ui.add_space(8.0);
-
-    // Card 3: Progressive High-Resolution Subdivision (L7 live -> L8 High-Res -> L9 Finalize).
-    inspector_card(ui, palette, "Mesh Resolution", |ui| {
-        let level = app.world.physical.level;
-        let verts = app.world.physical.positions.len();
-        let spacing_km = match level {
-            0..=5 => 210,
-            6 => 104,
-            7 => 52,
-            8 => 26,
-            _ => 13,
-        };
-        let verts_label = if verts >= 1_000_000 {
-            format!("{:.2}M verts", verts as f32 / 1_000_000.0)
-        } else {
-            format!("{}k verts", verts / 1000)
-        };
-        ui.label(
-            egui::RichText::new(format!("Active: Level {level} ({verts_label} · ~{spacing_km} km)"))
-                .monospace()
-                .size(11.0)
-                .color(palette.ink),
-        );
-
-        ui.add_space(5.0);
-        if level < 8 {
-            ui.add_enabled_ui(!app.worker_busy, |ui| {
-                if ochre_action_button(ui, palette, "Subdivide to High-Res (L8 · 655k)")
-                    .on_hover_text(
-                        "Freezes tectonics and subdivides to 655,362 vertices (~26 km spacing) \
-                         for crisp coastlines and detailed lakes while preserving your rivers",
-                    )
-                    .clicked()
-                {
-                    app.subdivide_to_high_res();
-                }
-            });
-        } else if level == 8 {
-            ui.label(
-                egui::RichText::new("High-Res Level 8 active (tectonics frozen).")
-                    .size(11.0)
-                    .color(palette.blue),
-            );
-            ui.add_space(4.0);
-            ui.add_enabled_ui(!app.worker_busy, |ui| {
-                if ochre_action_button(ui, palette, "Finalize Ultra-Res (L9 · 2.6M)")
-                    .on_hover_text(
-                        "Final export resolution: 2,621,442 vertices (~13 km spacing). \
-                         Uses ~2 GB RAM and takes ~5 seconds — best used when ready to export.",
-                    )
-                    .clicked()
-                {
-                    app.subdivide_to_high_res();
-                }
-            });
-        } else {
-            ui.label(
-                egui::RichText::new("Finalize Level 9 active (2.62M vertices, tectonics frozen).")
-                    .size(11.0)
-                    .color(palette.blue),
-            );
-        }
-    });
-
-    ui.add_space(8.0);
-
-    // Collapsed Advanced Drawer.
-    egui::CollapsingHeader::new(
-        egui::RichText::new("Advanced & Watershed Stats")
-            .size(12.0)
-            .strong()
-            .color(palette.ink),
-    )
-    .default_open(false)
-    .show(ui, |ui| {
-        inspector_card(ui, palette, "Hydrology & Climate", |ui| {
-            let river_count = app.world.hydrology.rivers.len();
-            let lake_cells = app
-                .world
-                .hydrology
-                .is_lake
-                .iter()
-                .filter(|&&l| l)
-                .count();
-            let avg_rain = if app.world.physical.rainfall.is_empty() {
-                0.0
-            } else {
-                app.world.physical.rainfall.iter().sum::<f32>()
-                    / app.world.physical.rainfall.len() as f32
-            };
-
-            metric_row(ui, palette, "Vector Rivers", &format!("{river_count}"));
-            metric_row(ui, palette, "Inland Lake Cells", &format!("{lake_cells}"));
-            metric_row(ui, palette, "Mean Rainfall", &format!("{avg_rain:.0} mm/yr"));
-            ui.add_space(4.0);
-            if toggle_chip(ui, palette, "Recompute Climate & Rivers", false).clicked() {
+        ui.horizontal(|ui| {
+            if toggle_chip(ui, palette, "Recompute", false)
+                .on_hover_text("Re-run climate simulation, lakes, erosion, and vector rivers")
+                .clicked()
+            {
                 app.rebuild_surface_climate_hydrology();
+            }
+            if toggle_chip(ui, palette, "Reset Defaults", false)
+                .on_hover_text("Restore default moisture (1.00), erosion (0.45), and sea level (0 m)")
+                .clicked()
+            {
+                app.reset_climate_hydrology_to_default();
             }
         });
     });
-}
 
-fn metric_row(ui: &mut egui::Ui, palette: ThemePalette, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(11.0).color(palette.secondary_text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(value)
-                    .monospace()
-                    .size(11.0)
-                    .strong()
-                    .color(palette.ink),
-            );
+    ui.add_space(8.0);
+
+    // Card 2: Quick Climate Data Previews (1-click shortcut to relevant Scientific Data layers)
+    inspector_card(ui, palette, "Inspect Climate Layers", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::new(5.0, 5.0);
+            for (label, overlay) in [
+                ("Biomes", ScientificOverlay::KoppenClimate),
+                ("Rainfall", ScientificOverlay::Rainfall),
+                ("Temp", ScientificOverlay::Temperature),
+                ("Winds", ScientificOverlay::WindsAndCurrents),
+                ("Elevation", ScientificOverlay::ElevationHeatmap),
+            ] {
+                let active = app.visual_mode == VisualMode::Scientific
+                    && app.scientific_overlay == overlay;
+                if toggle_chip(ui, palette, label, active)
+                    .on_hover_text(overlay.label())
+                    .clicked()
+                {
+                    if active {
+                        app.visual_mode = VisualMode::Satellite;
+                    } else {
+                        app.visual_mode = VisualMode::Scientific;
+                        app.scientific_overlay = overlay;
+                    }
+                }
+            }
         });
+
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Click an active layer again to return to Satellite view.")
+                .size(10.0)
+                .color(palette.secondary_text),
+        );
+    });
+
+    ui.add_space(8.0);
+
+    // Card 3: Watershed & Climate Diagnostics
+    inspector_card(ui, palette, "Watershed Stats", |ui| {
+        let river_count = app.world.hydrology.rivers.len();
+        let lake_cells = app
+            .world
+            .hydrology
+            .is_lake
+            .iter()
+            .filter(|&&l| l)
+            .count();
+        let avg_rain = if app.world.physical.rainfall.is_empty() {
+            0.0
+        } else {
+            app.world.physical.rainfall.iter().sum::<f32>()
+                / app.world.physical.rainfall.len() as f32
+        };
+
+        metric_row(ui, palette, "Vector Rivers", &format!("{river_count}"));
+        metric_row(ui, palette, "Inland Lake Cells", &format!("{lake_cells}"));
+        metric_row(ui, palette, "Mean Rainfall", &format!("{avg_rain:.0} mm/yr"));
     });
 }

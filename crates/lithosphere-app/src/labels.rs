@@ -22,6 +22,7 @@ pub struct LabelVisibility {
     pub continents: bool,
     pub seas_and_lakes: bool,
     pub rivers: bool,
+    pub volcanoes: bool,
     pub countries: bool,
     pub cities: bool,
 }
@@ -33,6 +34,7 @@ impl Default for LabelVisibility {
             continents: true,
             seas_and_lakes: true,
             rivers: true,
+            volcanoes: true,
             countries: true,
             cities: true,
         }
@@ -46,6 +48,7 @@ impl LabelVisibility {
             LabelCategory::Continent => self.continents,
             LabelCategory::SeaOrLake => self.seas_and_lakes,
             LabelCategory::River => self.rivers,
+            LabelCategory::Volcano => self.volcanoes,
             LabelCategory::Country => self.countries,
             LabelCategory::City => self.cities,
         }
@@ -133,9 +136,16 @@ pub fn paint_viewport_labels(
         let (display_text, font, fill_col, halo_col, pad) =
             style_for_label(lbl, active_zoom, visual_mode, is_dark_surface, alpha);
 
+        let is_volcano = lbl.category == LabelCategory::Volcano;
+        let text_pos = if is_volcano {
+            screen_pos + Vec2::new(0.0, 9.5)
+        } else {
+            screen_pos
+        };
+
         let galley = painter.layout_no_wrap(display_text, font.clone(), fill_col);
         let text_size = galley.size();
-        let rect = Rect::from_center_size(screen_pos, text_size);
+        let rect = Rect::from_center_size(text_pos, text_size);
         let padded = rect.expand2(pad);
 
         // Priority-sorted 2D bounding-box collision culling.
@@ -143,6 +153,24 @@ pub fn paint_viewport_labels(
             continue;
         }
         placed_rects.push(padded);
+
+        if is_volcano {
+            // Crisp cartographic summit triangle marker (`▲`) anchored on the volcanic peak.
+            let a = (alpha * 245.0).round().clamp(0.0, 255.0) as u8;
+            let tri_fill = Color32::from_rgba_unmultiplied(201, 59, 43, a);
+            let tri_stroke = Color32::from_rgba_unmultiplied(24, 22, 22, a);
+            let r = 4.2_f32;
+            let pts = vec![
+                Pos2::new(screen_pos.x, screen_pos.y - r * 1.15),
+                Pos2::new(screen_pos.x - r, screen_pos.y + r * 0.75),
+                Pos2::new(screen_pos.x + r, screen_pos.y + r * 0.75),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                tri_fill,
+                egui::Stroke::new(1.1, tri_stroke),
+            ));
+        }
 
         // Crisp 4-way cartographic halo so text stays legible over dark mountains or oceans.
         let halo_offsets = [
@@ -153,7 +181,7 @@ pub fn paint_viewport_labels(
         ];
         for off in halo_offsets {
             painter.text(
-                screen_pos + off,
+                text_pos + off,
                 Align2::CENTER_CENTER,
                 galley.job.text.as_str(),
                 font.clone(),
@@ -161,7 +189,7 @@ pub fn paint_viewport_labels(
             );
         }
         painter.text(
-            screen_pos,
+            text_pos,
             Align2::CENTER_CENTER,
             galley.job.text.as_str(),
             font,
@@ -333,6 +361,20 @@ fn style_for_label(
                 fill,
                 light_halo,
                 Vec2::new(8.0, 5.0),
+            )
+        }
+        LabelCategory::Volcano => {
+            let fill = if visual_mode == VisualMode::Satellite {
+                Color32::from_rgba_unmultiplied(255, 224, 210, a)
+            } else {
+                Color32::from_rgba_unmultiplied(132, 34, 24, a)
+            };
+            (
+                lbl.text.clone(),
+                FontId::new(10.0, FontFamily::Proportional),
+                fill,
+                light_halo,
+                Vec2::new(8.0, 8.0),
             )
         }
         LabelCategory::Country | LabelCategory::City => {

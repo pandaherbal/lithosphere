@@ -23,8 +23,12 @@ pub enum ExportVisualStyle {
     GoogleMaps,
     TopographicAtlas,
     Satellite,
-    /// Scientific data overlay (`0=Plates, 1=Elevation, 2=Rainfall, 3=Temp, 4=Köppen, 5=Winds`).
+    /// Scientific data overlay (`0=Plates, 1=Elevation, 2=Rainfall, 3=Temp, 4=Köppen, 5=Winds, 6=Currents`).
     Scientific(u8),
+    /// Plain pure-white canvas (`#FFFFFF`) with crisp watertight `#000000` black outlines
+    /// along every water/land boundary (oceans, inner seas, islands & lakes) for Photoshop/GIMP.
+    /// When `fill_water_blue` is true, water bodies fill with flat cartographic light blue (`#C6E4F6`).
+    BlankOutline { fill_water_blue: bool },
 }
 
 /// Configuration for exporting a full-world 2D projected PNG map.
@@ -132,6 +136,7 @@ pub struct SphereTriSampler<'a> {
     gpu_lake_depth: Vec<f32>,
     wind_en: Vec<[f32; 2]>,
     sea_level: f32,
+    seed_off: Vec3,
 }
 
 impl<'a> SphereTriSampler<'a> {
@@ -212,6 +217,13 @@ impl<'a> SphereTriSampler<'a> {
             })
             .collect();
 
+        let h = world.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let seed_off = Vec3::new(
+            (h & 0xFFFF) as f32 * 0.001,
+            ((h >> 16) & 0xFFFF) as f32 * 0.001,
+            ((h >> 32) & 0xFFFF) as f32 * 0.001,
+        );
+
         Self {
             world,
             vertex_tris,
@@ -221,6 +233,7 @@ impl<'a> SphereTriSampler<'a> {
             gpu_lake_depth,
             wind_en,
             sea_level,
+            seed_off,
         }
     }
 
@@ -313,20 +326,44 @@ impl<'a> SphereTriSampler<'a> {
         };
 
         let cur = &self.world.climate_diag.current_anomaly_c;
+        let raw_elev =
+            (p.elevation[ia] * w0 + p.elevation[ib] * w1 + p.elevation[ic] * w2) - self.sea_level;
+        let slope_e = self.slope_en[ia][0] * w0 + self.slope_en[ib][0] * w1 + self.slope_en[ic][0] * w2;
+        let slope_n = self.slope_en[ia][1] * w0 + self.slope_en[ib][1] * w1 + self.slope_en[ic][1] * w2;
+        let rain_mm = p.rainfall[ia] * w0 + p.rainfall[ib] * w1 + p.rainfall[ic] * w2;
+        let temp_c = p.temperature[ia] * w0 + p.temperature[ib] * w1 + p.temperature[ic] * w2;
+        let base_lake_sdf = self.gpu_lake_depth[ia] * w0
+            + self.gpu_lake_depth[ib] * w1
+            + self.gpu_lake_depth[ic] * w2;
+
+        let abs_lat = dir.y.clamp(-1.0, 1.0).asin().abs().to_degrees();
+        let slope_norm = (slope_e * slope_e + slope_n * slope_n).sqrt() / 42_000.0;
+        let elev = raw_elev
+            + universal_coast_delta_m(dir, raw_elev, slope_norm, self.seed_off)
+            + glacial_fjord_delta_m(dir, abs_lat, raw_elev, slope_norm, self.seed_off);
+        let mesh_lake_sdf =
+            base_lake_sdf + highland_lake_fractal_delta_m(dir, base_lake_sdf, self.seed_off);
+        let lake_depth = mesh_lake_sdf.max(glacial_lakeland_sdf_m(
+            dir,
+            abs_lat,
+            elev,
+            rain_mm,
+            temp_c,
+            slope_norm,
+            self.seed_off,
+        ));
+
         SurfaceSample {
-            elev: (p.elevation[ia] * w0 + p.elevation[ib] * w1 + p.elevation[ic] * w2)
-                - self.sea_level,
-            slope_e: self.slope_en[ia][0] * w0 + self.slope_en[ib][0] * w1 + self.slope_en[ic][0] * w2,
-            slope_n: self.slope_en[ia][1] * w0 + self.slope_en[ib][1] * w1 + self.slope_en[ic][1] * w2,
-            rain_mm: p.rainfall[ia] * w0 + p.rainfall[ib] * w1 + p.rainfall[ic] * w2,
-            temp_c: p.temperature[ia] * w0 + p.temperature[ib] * w1 + p.temperature[ic] * w2,
+            elev,
+            slope_e,
+            slope_n,
+            rain_mm,
+            temp_c,
             biome_id: p.biome.get(dom).copied().unwrap_or(0),
             current_c: cur.get(ia).copied().unwrap_or(0.0) * w0
                 + cur.get(ib).copied().unwrap_or(0.0) * w1
                 + cur.get(ic).copied().unwrap_or(0.0) * w2,
-            lake_depth: self.gpu_lake_depth[ia] * w0
-                + self.gpu_lake_depth[ib] * w1
-                + self.gpu_lake_depth[ic] * w2,
+            lake_depth,
             plate_color: self.plate_color[dom],
             plate_boundary: self.plate_boundary[ia] * w0
                 + self.plate_boundary[ib] * w1
@@ -374,38 +411,105 @@ pub fn export_projection_png(
         })
         .collect();
 
-    let bg_rgba: [u8; 4] = if cfg.dark_background {
+    let is_blank_outline = matches!(cfg.style, ExportVisualStyle::BlankOutline { .. });
+    let bg_rgba: [u8; 4] = if is_blank_outline {
+        [255, 255, 255, 255]
+    } else if cfg.dark_background {
         [18, 22, 30, 255]
     } else {
         [246, 244, 238, 255]
     };
 
     let mut rgba = vec![0u8; w * h * 4];
-    rgba.par_chunks_mut(w * 4).enumerate().for_each(|(py, row)| {
-        for px in 0..w {
-            let idx = py * w + px;
-            let out = &mut row[px * 4..px * 4 + 4];
-            let Some((s, lat, lon)) = samples[idx] else {
-                out.copy_from_slice(&bg_rgba);
-                continue;
-            };
+    if let ExportVisualStyle::BlankOutline { fill_water_blue } = cfg.style {
+        // Compute exact binary water/land mask (sea-level & lake aware) so every coastline,
+        // island, inner sea, and lake gets a 100% watertight `#000000` outline on `#FFFFFF`
+        // (with optional flat cartographic light-blue `#C6E4F6` water fill).
+        let is_land_px: Vec<u8> = samples
+            .par_iter()
+            .map(|opt| match opt {
+                Some((s, _, _)) => {
+                    if s.elev > 0.0 && s.lake_depth <= 0.0 {
+                        2 // dry land
+                    } else {
+                        1 // water (ocean, inner sea, or lake)
+                    }
+                }
+                None => 0, // outside projection silhouette
+            })
+            .collect();
 
-            let (elev_fw, lake_fw) = sample_fwidth(&samples, w, h, px, py, s.elev, s.lake_depth);
-            let rgb = shade_surface_sample(
-                s,
-                lat,
-                lon,
-                elev_fw,
-                lake_fw,
-                cfg.style,
-                cfg.show_plate_boundaries,
-            );
-            out[0] = rgb[0];
-            out[1] = rgb[1];
-            out[2] = rgb[2];
-            out[3] = 255;
-        }
-    });
+        let water_rgba: [u8; 4] = if fill_water_blue {
+            [198, 228, 246, 255] // Flat light blue (#C6E4F6) for easy Magic Wand / Paint Bucket
+        } else {
+            [255, 255, 255, 255]
+        };
+
+        let thick_2px = cfg.width >= 6144;
+        rgba.par_chunks_mut(w * 4).enumerate().for_each(|(py, row)| {
+            for px in 0..w {
+                let idx = py * w + px;
+                let out = &mut row[px * 4..px * 4 + 4];
+                let me = is_land_px[idx];
+                if me == 0 {
+                    out.copy_from_slice(&bg_rgba);
+                    continue;
+                }
+
+                // A land pixel bordering any 4-connected water pixel forms a watertight 1px outline;
+                // at 8K (`>= 6144px`), also stroke the adjacent water pixel for a crisp 2px line.
+                let mut is_edge = false;
+                let check_target = if me == 2 { 1u8 } else if thick_2px { 2u8 } else { 255u8 };
+                if check_target != 255 {
+                    let left = if px > 0 { is_land_px[idx - 1] } else { me };
+                    let right = if px + 1 < w { is_land_px[idx + 1] } else { me };
+                    let up = if py > 0 { is_land_px[idx - w] } else { me };
+                    let down = if py + 1 < h { is_land_px[idx + w] } else { me };
+                    if left == check_target
+                        || right == check_target
+                        || up == check_target
+                        || down == check_target
+                    {
+                        is_edge = true;
+                    }
+                }
+
+                if is_edge {
+                    out.copy_from_slice(&[0, 0, 0, 255]);
+                } else if me == 1 {
+                    out.copy_from_slice(&water_rgba);
+                } else {
+                    out.copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        });
+    } else {
+        rgba.par_chunks_mut(w * 4).enumerate().for_each(|(py, row)| {
+            for px in 0..w {
+                let idx = py * w + px;
+                let out = &mut row[px * 4..px * 4 + 4];
+                let Some((s, lat, lon)) = samples[idx] else {
+                    out.copy_from_slice(&bg_rgba);
+                    continue;
+                };
+
+                let (elev_fw, lake_fw) = sample_fwidth(&samples, w, h, px, py, s.elev, s.lake_depth);
+                let rgb = shade_surface_sample(
+                    s,
+                    lat,
+                    lon,
+                    elev_fw,
+                    lake_fw,
+                    cfg.style,
+                    cfg.show_plate_boundaries,
+                );
+                out[0] = rgb[0];
+                out[1] = rgb[1];
+                out[2] = rgb[2];
+                out[3] = 255;
+            }
+        });
+    }
 
     // Rasterize crisp anti-aliased vector rivers via `tiny-skia` on top of the terrain.
     let size = IntSize::from_wh(cfg.width, cfg.height)
@@ -650,6 +754,13 @@ fn rasterize_rivers_on_pixmap<P>(
         ExportVisualStyle::TopographicAtlas => (51, 125, 194),
         ExportVisualStyle::Satellite => (36, 99, 158),
         ExportVisualStyle::Scientific(_) => (26, 77, 138),
+        ExportVisualStyle::BlankOutline { fill_water_blue } => {
+            if fill_water_blue {
+                (70, 145, 200)
+            } else {
+                (24, 26, 28)
+            }
+        }
     };
     paint.set_color_rgba8(r, g, b, 245);
 
@@ -854,6 +965,125 @@ fn sat_fbm3(p: Vec3) -> f32 {
         + sat_noise3(p * 4.41 + Vec3::new(19.3, 3.9, 11.7)) * 0.15
 }
 
+fn universal_coast_delta_m(n: Vec3, raw_elev: f32, slope_norm: f32, seed_off: Vec3) -> f32 {
+    let band = smoothstep(-780.0, -90.0, raw_elev) * (1.0 - smoothstep(140.0, 780.0, raw_elev));
+    if band <= 0.001 {
+        return 0.0;
+    }
+    let warp = Vec3::new(
+        sat_noise3(n * 22.0 + seed_off + Vec3::new(2.7, 8.1, 4.3)),
+        sat_noise3(n * 22.0 + seed_off + Vec3::new(9.3, 1.7, 6.9)),
+        sat_noise3(n * 22.0 + seed_off + Vec3::new(5.1, 12.4, 1.9)),
+    );
+    let q = n + warp * 0.015;
+    let f_macro = sat_fbm3(q * 36.0 + seed_off * 0.6);
+    let f_micro = sat_fbm3(q * 88.0 + seed_off * 1.2 + Vec3::new(13.1, 4.7, 9.2));
+    let frac_wave = f_macro * 0.68 + f_micro * 0.32;
+    let amp = (135.0 + 380.0 * slope_norm.clamp(0.0, 1.35)) * band;
+    frac_wave * amp
+}
+
+fn glacial_fjord_delta_m(
+    n: Vec3,
+    abs_lat: f32,
+    raw_elev: f32,
+    slope_norm: f32,
+    seed_off: Vec3,
+) -> f32 {
+    let fjord_lat = smoothstep(48.0, 62.0, abs_lat);
+    if fjord_lat <= 0.001 {
+        return 0.0;
+    }
+    let coast_band = smoothstep(-460.0, -85.0, raw_elev) * (1.0 - smoothstep(230.0, 660.0, raw_elev));
+    if coast_band <= 0.001 {
+        return 0.0;
+    }
+    let region = smoothstep(-0.22, 0.44, sat_fbm3(n * 4.8 + seed_off));
+    let mountain_coast = 0.28 + 0.72 * smoothstep(0.06, 0.34, slope_norm);
+    let strength = fjord_lat * coast_band * region * mountain_coast;
+    if strength <= 0.002 {
+        return 0.0;
+    }
+
+    let warp = Vec3::new(
+        sat_noise3(n * 34.0 + seed_off),
+        sat_noise3(n * 34.0 + seed_off + Vec3::new(11.3, 5.7, 2.9)),
+        sat_noise3(n * 34.0 + seed_off + Vec3::new(4.1, 13.9, 8.3)),
+    );
+    let q = n + warp * 0.011;
+    let ch1 = 1.0 - smoothstep(0.0, 0.24, sat_noise3(q * 58.0 + seed_off * 0.7).abs());
+    let ch2 = 1.0
+        - smoothstep(
+            0.0,
+            0.22,
+            sat_noise3(q * 124.0 + seed_off * 1.3 + Vec3::new(7.1, 2.3, 9.7)).abs(),
+        );
+    let fjord_cut = ch1.max(ch2 * 0.72);
+    let skerry = smoothstep(0.16, 0.60, sat_fbm3(q * 92.0 + seed_off * 1.1));
+    (skerry * 270.0 * (1.0 - fjord_cut * 0.85) - fjord_cut * 440.0) * strength
+}
+
+fn highland_lake_fractal_delta_m(n: Vec3, base_lake_sdf: f32, seed_off: Vec3) -> f32 {
+    let band = 1.0 - smoothstep(45.0, 260.0, base_lake_sdf.abs());
+    if band <= 0.001 {
+        return 0.0;
+    }
+    let warp = Vec3::new(
+        sat_noise3(n * 28.0 + seed_off + Vec3::new(6.3, 1.9, 10.4)),
+        sat_noise3(n * 28.0 + seed_off + Vec3::new(12.1, 7.4, 3.2)),
+        sat_noise3(n * 28.0 + seed_off + Vec3::new(3.8, 14.5, 8.7)),
+    );
+    let q = n + warp * 0.013;
+    let wave = sat_fbm3(q * 48.0 + seed_off * 0.85) * 0.68
+        + sat_noise3(q * 112.0 + seed_off * 1.4) * 0.32;
+    wave * 95.0 * band
+}
+
+fn glacial_lakeland_sdf_m(
+    n: Vec3,
+    abs_lat: f32,
+    eff_elev: f32,
+    rain_mm: f32,
+    temp_c: f32,
+    slope_norm: f32,
+    seed_off: Vec3,
+) -> f32 {
+    let shield_lat = smoothstep(46.0, 56.0, abs_lat) * (1.0 - smoothstep(70.0, 77.0, abs_lat));
+    let shield_elev = smoothstep(22.0, 80.0, eff_elev) * (1.0 - smoothstep(320.0, 680.0, eff_elev));
+    let shield_flat = 1.0 - smoothstep(0.14, 0.34, slope_norm);
+    let shield_wet = smoothstep(260.0, 480.0, rain_mm) * smoothstep(-8.0, -1.0, temp_c);
+    let phys_ok = shield_lat.min(shield_elev).min(shield_flat.min(shield_wet));
+    if phys_ok <= 0.005 {
+        return -500.0;
+    }
+
+    let reg_mask = smoothstep(-0.18, 0.26, sat_fbm3(n * 6.2 + seed_off + Vec3::new(21.7, 8.3, 14.9)));
+    let lake_zone = phys_ok * reg_mask;
+    if lake_zone <= 0.005 {
+        return -500.0;
+    }
+
+    let sheared = Vec3::new(
+        n.x * 1.75 + n.z * 0.55,
+        n.y * 1.15,
+        n.z * 0.78 - n.x * 0.55,
+    );
+    let lw = Vec3::new(
+        sat_noise3(n * 42.0 + seed_off + Vec3::new(3.1, 9.7, 15.2)),
+        sat_noise3(n * 42.0 + seed_off + Vec3::new(14.3, 2.1, 7.8)),
+        sat_noise3(n * 42.0 + seed_off + Vec3::new(6.9, 17.4, 4.3)),
+    );
+    let ql = sheared + lw * 0.013;
+
+    let med_val = sat_fbm3(ql * 36.0 + seed_off * 0.8);
+    let med_sdf = (med_val - (0.95 + (0.41 - 0.95) * lake_zone)) * 320.0;
+
+    let fine_val = sat_noise3(ql * 84.0 + seed_off * 1.4) * 0.70
+        + sat_noise3(ql * 168.0 + seed_off * 2.1) * 0.30;
+    let fine_sdf = (fine_val - (0.95 + (0.44 - 0.95) * lake_zone)) * 240.0;
+    med_sdf.max(fine_sdf)
+}
+
 fn satellite_land_albedo(
     n: Vec3,
     lat_deg: f32,
@@ -926,22 +1156,23 @@ fn satellite_land_albedo(
 
 fn koppen_color(biome_id: u8) -> Vec3 {
     match biome_id {
-        1 => srgb_to_lin(0.00, 0.00, 0.85),
-        2 => srgb_to_lin(0.00, 0.47, 1.00),
-        3 => srgb_to_lin(0.27, 0.67, 0.98),
-        4 => srgb_to_lin(0.96, 0.14, 0.08),
-        5 => srgb_to_lin(0.98, 0.58, 0.56),
-        6 => srgb_to_lin(0.94, 0.64, 0.10),
-        7 => srgb_to_lin(0.97, 0.85, 0.42),
-        8 => srgb_to_lin(0.95, 0.95, 0.15),
-        9 => srgb_to_lin(0.75, 0.96, 0.32),
-        10 => srgb_to_lin(0.42, 0.95, 0.32),
-        11 => srgb_to_lin(0.08, 0.92, 0.92),
-        12 => srgb_to_lin(0.22, 0.72, 0.92),
-        13 => srgb_to_lin(0.06, 0.49, 0.49),
-        14 => srgb_to_lin(0.68, 0.68, 0.68),
-        15 => srgb_to_lin(0.92, 0.95, 0.99),
-        _ => srgb_to_lin(0.84, 0.89, 0.93),
+        1 => srgb_to_lin(0.102, 0.478, 0.263),  // Tropical Rainforest
+        2 => srgb_to_lin(0.176, 0.620, 0.349),  // Tropical Monsoon
+        3 => srgb_to_lin(0.898, 0.710, 0.345),  // Savanna
+        4 => srgb_to_lin(0.910, 0.608, 0.357),  // Hot Desert
+        5 => srgb_to_lin(0.969, 0.843, 0.725),  // Cold Desert
+        6 => srgb_to_lin(0.984, 0.878, 0.482),  // Semidesert
+        7 => srgb_to_lin(0.953, 0.961, 0.847),  // Grass Steppe
+        8 => srgb_to_lin(0.953, 0.576, 0.145),  // Mediterranean
+        9 => srgb_to_lin(0.376, 0.745, 0.486),  // Subtropical Forest
+        10 => srgb_to_lin(0.278, 0.702, 0.384), // Atlantic Forest
+        11 => srgb_to_lin(0.525, 0.780, 0.557), // Central Mixed Forest
+        12 => srgb_to_lin(0.729, 0.878, 0.769), // Eastern Mixed Forest
+        13 => srgb_to_lin(0.573, 0.659, 0.325), // Boreal Forest (Taiga)
+        14 => srgb_to_lin(0.608, 0.525, 0.737), // Tundra
+        15 => srgb_to_lin(0.957, 0.969, 0.980), // Ice Sheet
+        16 => srgb_to_lin(0.463, 0.494, 0.212), // Montane Forest & Meadow
+        _ => srgb_to_lin(0.722, 0.867, 0.949),  // Ocean
     }
 }
 
@@ -986,6 +1217,16 @@ fn shade_surface_sample(
     };
 
     let mut color = match style {
+        ExportVisualStyle::BlankOutline { fill_water_blue } => {
+            let shore = coast_stroke.max(lake_shore * land_mask);
+            let water_col = if fill_water_blue {
+                srgb_to_lin(198.0 / 255.0, 228.0 / 255.0, 246.0 / 255.0)
+            } else {
+                Vec3::ONE
+            };
+            let base = water_col.lerp(Vec3::ONE, land_mask).lerp(water_col, lake_mask * land_mask);
+            base.lerp(Vec3::ZERO, shore)
+        }
         ExportVisualStyle::GoogleMaps => {
             let gm_ocean = srgb_to_lin(0.667, 0.827, 0.875);
             let gm_shelf = srgb_to_lin(0.715, 0.858, 0.898);
@@ -1207,6 +1448,96 @@ mod tests {
         assert_eq!(progress_hits.load(Ordering::Relaxed), 5);
         assert!(tiles_dir.join("0").join("0").join("0.png").exists());
         assert!(tiles_dir.join("1").join("1").join("1.png").exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn blank_outline_export_is_pure_white_with_black_outlines_and_sea_level_aware() {
+        let mut world =
+            World::with_level_and_config(2026_0505, 4, crate::TectonicConfig::fresh());
+        let tmp_dir = std::env::temp_dir().join("lithosphere_outline_test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cfg = ProjectionExportConfig {
+            projection: FlatProjection::Equirectangular,
+            style: ExportVisualStyle::BlankOutline {
+                fill_water_blue: false,
+            },
+            width: 256,
+            height: 128,
+            include_rivers: false,
+            show_plate_boundaries: false,
+            dark_background: false,
+        };
+
+        let out_0 = tmp_dir.join("outline_0m.png");
+        export_projection_png(&world, &out_0, &cfg).expect("export blank outline 0m");
+
+        // Decode and verify every pixel is strictly pure white (#FFFFFF) or pure black (#000000).
+        let dec = png::Decoder::new(std::io::BufReader::new(File::open(&out_0).unwrap()));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf_0 = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf_0).unwrap();
+        let pixels_0 = &buf_0[..info.buffer_size()];
+        let mut black_0 = 0usize;
+        let mut white_0 = 0usize;
+        for px in pixels_0.chunks_exact(4) {
+            assert_eq!(px[3], 255);
+            if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                black_0 += 1;
+            } else if px[0] == 255 && px[1] == 255 && px[2] == 255 {
+                white_0 += 1;
+            } else {
+                panic!("Expected strictly pure black or pure white pixel, got {px:?}");
+            }
+        }
+        assert!(black_0 > 200, "Expected crisp black coastline outlines, got {black_0} px");
+        assert!(white_0 > black_0 * 5, "Expected predominantly pure white canvas");
+
+        // Raise sea level by +500 m and verify the exported outlines shift accordingly!
+        world.climate_config.sea_level_offset_m = 500.0;
+        world.hydrology_config.sea_level_offset_m = 500.0;
+        world.rebuild_surface_and_hydrology();
+
+        let out_500 = tmp_dir.join("outline_500m.png");
+        export_projection_png(&world, &out_500, &cfg).expect("export blank outline +500m");
+        let dec2 = png::Decoder::new(std::io::BufReader::new(File::open(&out_500).unwrap()));
+        let mut reader2 = dec2.read_info().unwrap();
+        let mut buf_500 = vec![0u8; reader2.output_buffer_size().unwrap()];
+        let info2 = reader2.next_frame(&mut buf_500).unwrap();
+        assert_ne!(
+            &buf_0[..info.buffer_size()],
+            &buf_500[..info2.buffer_size()],
+            "Expected BlankOutline export to respond to sea_level_offset_m"
+        );
+
+        // Verify optional light-blue water fill (#C6E4F6) keeps land white and outlines black.
+        let cfg_blue = ProjectionExportConfig {
+            style: ExportVisualStyle::BlankOutline {
+                fill_water_blue: true,
+            },
+            ..cfg
+        };
+        let out_blue = tmp_dir.join("outline_blue.png");
+        export_projection_png(&world, &out_blue, &cfg_blue).expect("export blue water outline");
+        let dec3 = png::Decoder::new(std::io::BufReader::new(File::open(&out_blue).unwrap()));
+        let mut reader3 = dec3.read_info().unwrap();
+        let mut buf_blue = vec![0u8; reader3.output_buffer_size().unwrap()];
+        let info3 = reader3.next_frame(&mut buf_blue).unwrap();
+        let mut blue_px = 0usize;
+        for px in buf_blue[..info3.buffer_size()].chunks_exact(4) {
+            if px == [198, 228, 246, 255] {
+                blue_px += 1;
+            } else {
+                assert!(
+                    px == [0, 0, 0, 255] || px == [255, 255, 255, 255],
+                    "Unexpected pixel color in blue-water outline export: {px:?}"
+                );
+            }
+        }
+        assert!(blue_px > 5000, "Expected light-blue water fill pixels, got {blue_px}");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

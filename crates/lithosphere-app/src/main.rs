@@ -6,6 +6,7 @@ mod labels;
 mod renderer;
 mod tools;
 mod ui;
+mod wind;
 
 use app::LithosphereApp;
 use eframe::egui;

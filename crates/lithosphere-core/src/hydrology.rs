@@ -212,6 +212,58 @@ pub fn run_hydrology_pass_1(
     erosion_deltas
 }
 
+/// Computes per-vertex inland lake evaporation weights (`0.0` on dry land/ocean, `0.16..1.0`
+/// on above-sea-level lakes scaled by connected basin area normalized to Level 6).
+///
+/// Called between Hydrology Pass 1 and Climate so large inland lakes generate realistic
+/// lake-effect rainfall and greener downwind shores.
+pub fn compute_inland_lake_weights(planet: &PhysicalPlanet, sea_level: f32) -> Vec<f32> {
+    let n = planet.positions.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let (filled, _) = priority_flood_fill(&planet.elevation, &planet.neighbors, sea_level);
+    let mut is_inland_lake = vec![false; n];
+    for i in 0..n {
+        if planet.elevation[i] > sea_level && filled[i] - planet.elevation[i] > 18.0 {
+            is_inland_lake[i] = true;
+        }
+    }
+
+    let area_scale = cell_area_scale(planet.level);
+    let mut weights = vec![0.0_f32; n];
+    let mut visited = vec![false; n];
+
+    for start in 0..n {
+        if !is_inland_lake[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut comp = vec![start];
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            for &nbr in &planet.neighbors[u] {
+                if nbr != NO_NEIGHBOR {
+                    let ni = nbr as usize;
+                    if is_inland_lake[ni] && !visited[ni] {
+                        visited[ni] = true;
+                        comp.push(ni);
+                        stack.push(ni);
+                    }
+                }
+            }
+        }
+        let l6_area = comp.len() as f32 * area_scale;
+        // Scale smoothly: small ponds (~1-2 L6 cells) get ~0.22, huge inland seas (>= 22 L6 cells) reach 1.0.
+        let w = (l6_area / 22.0).sqrt().clamp(0.16, 1.0);
+        for &ci in &comp {
+            weights[ci] = w;
+        }
+    }
+
+    weights
+}
+
 /// **Hydrology Pass 2 (runs AFTER Climate):**
 /// Runs Priority-Flood depression filling, detects freshwater & endorheic lakes,
 /// routes rainfall-weighted discharge (`planet.flux`), applies light rainfall-driven river
@@ -310,10 +362,16 @@ pub fn run_hydrology_pass_2(
             stack.push(start);
             let mut max_basin_flux = 0.0_f32;
             let mut max_basin_depth = 0.0_f32;
+            let mut abs_lat_sum = 0.0_f32;
+            let mut elev_sum = 0.0_f32;
+            let mut rain_sum = 0.0_f32;
             while let Some(u) = stack.pop() {
                 comp.push(u);
                 max_basin_flux = max_basin_flux.max(flux[u]);
                 max_basin_depth = max_basin_depth.max(depth[u]);
+                abs_lat_sum += planet.positions[u].y.clamp(-1.0, 1.0).asin().abs().to_degrees();
+                elev_sum += planet.elevation[u] - sea_level;
+                rain_sum += planet.rainfall[u];
                 for &nbr in &planet.neighbors[u] {
                     if nbr != NO_NEIGHBOR {
                         let ni = nbr as usize;
@@ -324,9 +382,23 @@ pub fn run_hydrology_pass_2(
                     }
                 }
             }
-            if comp.len() >= min_highland_lake_cells
-                && max_basin_depth >= 35.0
-                && max_basin_flux >= 1_600.0
+            let cnt_f = comp.len().max(1) as f32;
+            let avg_abs_lat = abs_lat_sum / cnt_f;
+            let avg_elev = elev_sum / cnt_f;
+            let avg_rain = rain_sum / cnt_f;
+            // High-latitude humid continental shields (Finland / Canadian Shield) retain denser
+            // clusters of shallower glacial-scour lakes than warm temperate plains.
+            let is_glacial_shield = (52.0..=73.0).contains(&avg_abs_lat)
+                && avg_elev < 550.0
+                && avg_rain >= 340.0;
+            let req_cells = if is_glacial_shield {
+                (min_highland_lake_cells / 2).max(4)
+            } else {
+                min_highland_lake_cells
+            };
+            let req_depth = if is_glacial_shield { 18.0 } else { 35.0 };
+            let req_flux = if is_glacial_shield { 750.0 } else { 1_600.0 };
+            if comp.len() >= req_cells && max_basin_depth >= req_depth && max_basin_flux >= req_flux
             {
                 for &u in &comp {
                     highland_lake[u] = true;

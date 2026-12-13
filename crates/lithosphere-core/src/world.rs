@@ -1,11 +1,11 @@
 //! Top-level world data model using Structure-of-Arrays (SoA) layout and
 //! non-destructive simulation dependency DAG (ARCHITECTURE.md §3 & §4).
 
-use crate::climate::{ClimateConfig, ClimateDiagnostics, simulate_climate};
+use crate::climate::{ClimateConfig, ClimateDiagnostics, simulate_climate_with_lakes};
 use crate::geography::{MapLabel, extract_physical_labels};
 use crate::hydrology::{
-    HydrologyConfig, HydrologyData, adjust_rivers_for_subdivided_surface, run_hydrology_pass_1,
-    run_hydrology_pass_2,
+    HydrologyConfig, HydrologyData, adjust_rivers_for_subdivided_surface,
+    compute_inland_lake_weights, run_hydrology_pass_1, run_hydrology_pass_2,
 };
 use crate::overrides::{OverrideLayer, PaintBrushTool};
 use crate::sphere::{Icosphere, NO_NEIGHBOR, vec3_to_lat_lon_deg};
@@ -195,8 +195,11 @@ impl World {
             self.hydrology_config,
         );
 
-        // Climate: 6-band winds, ocean gyres, temperature, orographic rain, Köppen biomes.
-        self.climate_diag = simulate_climate(&mut self.physical, self.climate_config);
+        // Climate: wind-driven ocean currents, lake-effect evaporation, temperature, rainfall & biomes.
+        let lake_weights =
+            compute_inland_lake_weights(&self.physical, self.climate_config.sea_level_offset_m);
+        self.climate_diag =
+            simulate_climate_with_lakes(&mut self.physical, self.climate_config, &lake_weights);
 
         // Pass 2: Rainfall-weighted flux, lakes, valley polish & meandering vector rivers.
         self.hydrology = run_hydrology_pass_2(
@@ -207,10 +210,19 @@ impl World {
             pass1_deltas,
         );
 
-        // Extract deterministic geographic feature labels (Oceans, Continents, Lakes, Major Rivers).
+        // Keep ocean currents strictly zero on any shoreline cell shifted above sea level by Pass 2.
+        let sea_level = self.hydrology_config.sea_level_offset_m;
+        for (i, cv) in self.climate_diag.ocean_current.iter_mut().enumerate() {
+            if self.physical.elevation[i] > sea_level {
+                *cv = Vec3::ZERO;
+            }
+        }
+
+        // Extract deterministic geographic feature labels (Oceans, Continents, Lakes, Rivers, Volcanoes).
         self.labels = extract_physical_labels(
             &self.physical,
             &self.hydrology,
+            &self.tectonics.volcanoes,
             self.hydrology_config.sea_level_offset_m,
             self.seed,
         );
@@ -229,6 +241,170 @@ impl World {
             };
             self.physical.elevation[i] = (base + user_d + erod_d).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
         }
+    }
+
+    /// Surgical, non-destructive Taubin (`+λ / -μ`) smoothing pass targeting **only**
+    /// 60° coastal sawtooth zigzags, sheer 1-edge coastal cliffs, and sharp ridge kinks.
+    ///
+    /// Leaves flat plains, deep oceans, smooth broad coasts, and `locked_cells` untouched.
+    /// Writes deltas into `OverrideLayer` so edits remain non-destructive and reversible,
+    /// then refreshes climate, lakes, and rivers. Returns the number of polished cells.
+    pub fn smooth_sawtooth_coastlines(&mut self) -> usize {
+        let n = self.physical.positions.len();
+        self.overrides.resize(n);
+        let sea = self.hydrology_config.sea_level_offset_m;
+
+        // Work from the current pre-erosion sculpted surface (`tectonic_elevation + elevation_deltas`).
+        let mut z: Vec<f32> = (0..n)
+            .map(|i| {
+                (self.tectonic_elevation[i] + self.overrides.elevation_deltas[i])
+                    .clamp(MIN_ELEVATION_M, MAX_ELEVATION_M)
+            })
+            .collect();
+
+        // Step 1: Detect ONLY sawtooth coastal zigzags, sheer coastal cliffs, and sharp ridge kinks.
+        let mut raw_weight = vec![0.0_f32; n];
+        for i in 0..n {
+            if self.overrides.locked_cells[i] {
+                continue;
+            }
+            let zi = z[i] - sea;
+            let mut ring = [0.0_f32; 6];
+            let mut deg = 0usize;
+            let mut min_nz = f32::MAX;
+            let mut max_nz = -f32::MAX;
+            let mut sum_nz = 0.0_f32;
+
+            for &nbr in &self.physical.neighbors[i] {
+                if nbr == NO_NEIGHBOR {
+                    continue;
+                }
+                let zn = z[nbr as usize] - sea;
+                ring[deg] = zn;
+                deg += 1;
+                min_nz = min_nz.min(zn);
+                max_nz = max_nz.max(zn);
+                sum_nz += zn;
+            }
+            if deg < 3 {
+                continue;
+            }
+
+            let avg_nz = sum_nz / deg as f32;
+            let span = max_nz - min_nz;
+            let lap = (zi - avg_nz).abs();
+
+            // Count land/ocean sign transitions around the cyclic 1-ring.
+            let mut sign_transitions = 0u8;
+            let mut has_land = zi > 0.0;
+            let mut has_water = zi <= 0.0;
+            for k in 0..deg {
+                let a = ring[k] > 0.0;
+                let b = ring[(k + 1) % deg] > 0.0;
+                if a != b {
+                    sign_transitions += 1;
+                }
+                has_land |= a;
+                has_water |= !a;
+            }
+
+            let mut w = 0.0_f32;
+
+            // Case A: Alternating land/water 1-cell zigzag / spike sawtooth (4 or 6 transitions).
+            if sign_transitions >= 4 {
+                w = 1.0;
+            }
+            // Case B: Sheer 1-edge coastal cliff (pins the 0 m contour to a straight 60° edge).
+            else if has_land && has_water && span > 1450.0 {
+                w = w.max(((span - 1450.0) / 1600.0).clamp(0.0, 1.0));
+            }
+            // Case C: Jagged narrow mountain spine / ridge sawtooth above sea level.
+            else if zi > 350.0 && lap > 540.0 && span > 1500.0 {
+                w = w.max(((lap - 540.0) / 850.0).clamp(0.0, 0.85));
+            }
+
+            raw_weight[i] = w;
+        }
+
+        // Bleed a gentle feather (`0.32 * w`) into immediate unlocked 1-ring neighbors that
+        // sit near the cliff/coastline (`|z - sea| < 1800 m`) so transitions stay seamless
+        // without ever touching flat plains or deep ocean basins.
+        let mut weight = raw_weight.clone();
+        for i in 0..n {
+            if self.overrides.locked_cells[i] || (z[i] - sea).abs() > 1800.0 {
+                if self.overrides.locked_cells[i] {
+                    weight[i] = 0.0;
+                }
+                continue;
+            }
+            let mut max_nbr_w = 0.0_f32;
+            for &nbr in &self.physical.neighbors[i] {
+                if nbr != NO_NEIGHBOR {
+                    max_nbr_w = max_nbr_w.max(raw_weight[nbr as usize]);
+                }
+            }
+            weight[i] = weight[i].max(max_nbr_w * 0.32);
+        }
+
+        // Step 2: 2 iterations of volume-preserving Taubin smoothing (`+0.48` then `-0.50`)
+        // strictly weighted by `weight[i]`. Removes 60° zigzags without shrinking islands!
+        let mut tmp = z.clone();
+        for _ in 0..2 {
+            // Pass 1 (+lambda): damp high-frequency sawtooths.
+            for i in 0..n {
+                let w = weight[i];
+                if w <= 1e-4 {
+                    tmp[i] = z[i];
+                    continue;
+                }
+                let mut sum = 0.0_f32;
+                let mut cnt = 0.0_f32;
+                for &nbr in &self.physical.neighbors[i] {
+                    if nbr != NO_NEIGHBOR {
+                        sum += z[nbr as usize];
+                        cnt += 1.0;
+                    }
+                }
+                let avg = if cnt > 0.0 { sum / cnt } else { z[i] };
+                tmp[i] = (z[i] + 0.48 * w * (avg - z[i])).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
+            }
+
+            // Pass 2 (-mu): restore low-frequency volume & island area.
+            for i in 0..n {
+                let w = weight[i];
+                if w <= 1e-4 {
+                    z[i] = tmp[i];
+                    continue;
+                }
+                let mut sum = 0.0_f32;
+                let mut cnt = 0.0_f32;
+                for &nbr in &self.physical.neighbors[i] {
+                    if nbr != NO_NEIGHBOR {
+                        sum += tmp[nbr as usize];
+                        cnt += 1.0;
+                    }
+                }
+                let avg = if cnt > 0.0 { sum / cnt } else { tmp[i] };
+                z[i] = (tmp[i] - 0.50 * w * (avg - tmp[i])).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
+            }
+        }
+
+        // Step 3: Commit non-destructively into `OverrideLayer` and count polished cells.
+        let mut polished = 0usize;
+        for i in 0..n {
+            if weight[i] > 1e-3 {
+                let new_delta = (z[i] - self.tectonic_elevation[i]).clamp(-8000.0, 8000.0);
+                if (new_delta - self.overrides.elevation_deltas[i]).abs() > 0.5 {
+                    self.overrides.elevation_deltas[i] = new_delta;
+                    polished += 1;
+                }
+            }
+        }
+
+        if polished > 0 {
+            self.rebuild_surface_and_hydrology();
+        }
+        polished
     }
 
     /// Subdivides the planet by one icosphere level (up to `MAX_SUBDIVISION_LEVEL = 9`:
@@ -364,7 +540,7 @@ impl World {
         //   grow crisper and smoother rather than noisier.
         let level_steps = (target_level as i32 - 7).max(0);
         let freq_mult = 2.0_f32.powi(level_steps);
-        let amp_scale = 0.54_f32.powi(level_steps);
+        let amp_scale = 0.66_f32.powi(level_steps);
         let detail_seed =
             self.seed ^ 0x47E7_7777_9E37_79B9 ^ ((target_level as u64).wrapping_mul(0x9E37_79B9));
         let region_seed = self.seed ^ 0xA1B2_C3D4_E5F6_0123;
@@ -373,19 +549,64 @@ impl World {
                 continue;
             }
             let p = next_pos[i];
+            let base_z = next_tect_elev[i];
             let abs_lat_norm = p.y.clamp(-1.0, 1.0).asin().abs() / std::f32::consts::FRAC_PI_2;
             let region_var = 0.5 + 0.5 * coherent_sphere_fbm(p, 4.8, region_seed);
             let fjord_lat = ((abs_lat_norm - 0.52) / 0.34).clamp(0.0, 1.0);
-            let steepness = ((local_relief[i] - 420.0) / 1450.0).clamp(0.0, 1.0);
+            let steepness = ((local_relief[i] - 320.0) / 1350.0).clamp(0.0, 1.0);
+            // Keep healthy organic shoreline perturbation near sea level & inland basins so
+            // Loop subdivision breaks hex polygons into irregular bays instead of smooth pills/circles!
+            let shore_prox = (1.0 - (base_z.abs() / 680.0)).clamp(0.0, 1.0);
 
-            let roughness =
-                (0.08 + 0.32 * region_var * region_var + 0.42 * fjord_lat + 0.26 * steepness)
-                    .clamp(0.08, 1.0);
-            let detail_wave = coherent_sphere_fbm(p, 26.0 * freq_mult, detail_seed) * 0.68
-                + coherent_sphere_fbm(p, 48.0 * freq_mult, detail_seed ^ 0x55AA_9933) * 0.32;
-            let amp = (local_relief[i] * 0.075 + 42.0).min(135.0) * roughness * amp_scale;
+            let warp_scale = 0.016 / freq_mult;
+            let pw = (p + Vec3::new(
+                coherent_sphere_fbm(p, 16.0 * freq_mult, detail_seed ^ 0x1111_2222),
+                coherent_sphere_fbm(p, 16.0 * freq_mult, detail_seed ^ 0x3333_4444),
+                coherent_sphere_fbm(p, 16.0 * freq_mult, detail_seed ^ 0x5555_6666),
+            ) * warp_scale)
+                .normalize();
 
-            let refined = (next_tect_elev[i] + detail_wave * amp).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
+            let roughness = (0.18
+                + 0.28 * shore_prox
+                + 0.28 * region_var * region_var
+                + 0.38 * fjord_lat
+                + 0.24 * steepness)
+                .clamp(0.18, 1.0);
+            let detail_wave = coherent_sphere_fbm(pw, 26.0 * freq_mult, detail_seed) * 0.64
+                + coherent_sphere_fbm(pw, 52.0 * freq_mult, detail_seed ^ 0x55AA_9933) * 0.36;
+            let amp = (local_relief[i] * 0.11 + 65.0 + 75.0 * shore_prox).min(210.0)
+                * roughness
+                * amp_scale;
+
+            // Physical Pleistocene glacial carving sharpened at L8 & L9:
+            // - Steep high-latitude coastal mountains (`|lat| > 50°`) carve narrow U-shaped fjord
+            //   troughs cutting below sea level + offshore rocky skerry islets.
+            // - Flat high-latitude continental shields (`|lat| > 53°`, low relief) develop subtle
+            //   elongated glacial-scour hollows that feed Finnish-style lake clusters.
+            let mut glacial_delta = 0.0_f32;
+            if fjord_lat > 0.02 {
+                let coast_prox = (1.0 - (base_z.abs() / 580.0)).clamp(0.0, 1.0);
+                if coast_prox > 0.0 {
+                    let fjord_zone = (0.35 + 0.65 * steepness) * (0.45 + 0.55 * region_var);
+                    let f_channel = 1.0
+                        - coherent_sphere_fbm(pw, 38.0 * freq_mult, detail_seed ^ 0xF01D_5678).abs();
+                    let trough = (f_channel - 0.72).max(0.0) / 0.28;
+                    glacial_delta -= trough * trough * 240.0 * fjord_lat * coast_prox * fjord_zone * amp_scale;
+                }
+                let shield_flat = (1.0 - steepness)
+                    * ((base_z - 25.0) / 85.0).clamp(0.0, 1.0)
+                    * (1.0 - ((base_z - 240.0) / 260.0).clamp(0.0, 1.0));
+                if shield_flat > 0.05 && region_var > 0.42 {
+                    let scour_p = Vec3::new(pw.x * 1.45 + pw.z * 0.55, pw.y, pw.z * 1.45 - pw.x * 0.55);
+                    let scour = coherent_sphere_fbm(scour_p, 42.0 * freq_mult, detail_seed ^ 0x1A4E_C0DE);
+                    if scour > 0.28 {
+                        glacial_delta -= (scour - 0.28) * 95.0 * fjord_lat * shield_flat * amp_scale;
+                    }
+                }
+            }
+
+            let refined =
+                (base_z + detail_wave * amp + glacial_delta).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
             next_tect_elev[i] = refined;
             if refined > 0.0 {
                 next_crust_type[i] = CrustType::Continental;
@@ -427,6 +648,7 @@ impl World {
             self.labels = extract_physical_labels(
                 &self.physical,
                 &self.hydrology,
+                &self.tectonics.volcanoes,
                 self.hydrology_config.sea_level_offset_m,
                 self.seed,
             );
@@ -671,14 +893,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn world_initializes_default_level_7_mature_soa_consistently() {
+    fn world_initializes_default_level_7_fresh_soa_consistently() {
         let world = World::new(42);
         let n = world.physical.positions.len();
         assert_eq!(world.physical.level, DEFAULT_SUBDIVISION_LEVEL);
         assert_eq!(n, 163_842);
         assert!(
-            (world.physical.age_myr - 60.0).abs() < 1e-2,
-            "Expected 60 Myr mature tectonic warmup, got {} Myr",
+            world.physical.age_myr.abs() < 1e-3,
+            "Expected fresh 0.0 Myr default world, got {} Myr",
             world.physical.age_myr
         );
         assert_eq!(world.physical.neighbors.len(), n);
@@ -733,6 +955,25 @@ mod tests {
         assert_eq!(world.physical.triangles.len(), 1_310_720);
         assert_eq!(world.overrides.elevation_deltas.len(), 655_362);
         assert!(world.hydrology.rivers.len() >= l7_rivers * 7 / 10);
+    }
+
+    #[test]
+    fn smooth_sawtooth_is_selective_and_non_destructive() {
+        let mut world = World::with_level_and_config(42, 5, TectonicConfig::fresh());
+        let original_tect = world.tectonic_elevation.clone();
+        // Lock vertex 0 and verify it is never altered.
+        world.overrides.locked_cells[0] = true;
+        let locked_delta_before = world.overrides.elevation_deltas[0];
+
+        let polished = world.smooth_sawtooth_coastlines();
+        assert!(polished > 0, "Expected steep coastal/ridge sawtooth cells to be polished");
+        assert!(
+            polished < world.physical.positions.len() / 3,
+            "Sawtooth polish should only touch flagged cliffs/zigzags, got {polished}/{}",
+            world.physical.positions.len()
+        );
+        assert_eq!(world.tectonic_elevation, original_tect);
+        assert_eq!(world.overrides.elevation_deltas[0], locked_delta_before);
     }
 
     #[test]

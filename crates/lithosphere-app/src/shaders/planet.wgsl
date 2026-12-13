@@ -28,7 +28,7 @@ const ROBINSON_PDFE: array<f32, 19> = array<f32, 19>(
     0.6176, 0.6769, 0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761, 1.0000,
 );
 
-// Uniform buffer matching `struct PlanetUniforms` in renderer.rs (224 bytes, 16-byte aligned).
+// Uniform buffer matching `struct PlanetUniforms` in renderer.rs (240 bytes, 16-byte aligned).
 struct PlanetUniforms {
     view_proj: mat4x4<f32>,
     camera_pos_zoom: vec4<f32>,
@@ -47,6 +47,8 @@ struct PlanetUniforms {
     // x = brush_radius_rad (>0 when painting), y = scientific_overlay_id (0..5),
     // z = viewport_w_px, w = viewport_h_px
     brush_viewport: vec4<f32>,
+    // x = seed_ox, y = seed_oy, z = seed_oz, w = mesh_level
+    seed_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -288,7 +290,157 @@ fn sat_fbm3(p: vec3<f32>) -> f32 {
     return a * 0.55 + b * 0.30 + c * 0.15;
 }
 
-// Smooth, continuous physical Earth-like Satellite land albedo (zero discrete integer biome steps!).
+// Universal multi-octave domain-warped 3D fractal coastline & island-arc detail across ALL
+// latitudes: dissolves coarse mesh ovals/pills and 60° volcanic-arc triangle shards into
+// organic natural coastlines, bays, coves, headlands, and coherent volcanic island chains!
+fn universal_coast_delta_m(
+    n: vec3<f32>,
+    raw_elev: f32,
+    slope_norm: f32,
+    seed_off: vec3<f32>,
+    fine_lod: f32,
+) -> f32 {
+    let band = smoothstep(-780.0, -90.0, raw_elev) * (1.0 - smoothstep(140.0, 780.0, raw_elev));
+    if (band <= 0.001) {
+        return 0.0;
+    }
+    let warp = vec3<f32>(
+        sat_noise3(n * 22.0 + seed_off + vec3<f32>(2.7, 8.1, 4.3)),
+        sat_noise3(n * 22.0 + seed_off + vec3<f32>(9.3, 1.7, 6.9)),
+        sat_noise3(n * 22.0 + seed_off + vec3<f32>(5.1, 12.4, 1.9)),
+    );
+    let q = n + warp * 0.015;
+    let f_macro = sat_fbm3(q * 36.0 + seed_off * 0.6);
+    let f_micro = sat_fbm3(q * 88.0 + seed_off * 1.2 + vec3<f32>(13.1, 4.7, 9.2)) * fine_lod;
+    let frac_wave = f_macro * 0.68 + f_micro * 0.32;
+
+    // Scale displacement with local slope so steep volcanic island arcs bend cleanly across
+    // triangle edges (no 60° zigzag shards!) while flat coastal plains get graceful bays.
+    let amp = (135.0 + 380.0 * clamp(slope_norm, 0.0, 1.35)) * band;
+    return frac_wave * amp;
+}
+
+// Per-pixel Pleistocene glacial fjord carving & offshore skerry archipelagos on high-latitude
+// mountainous coasts (|lat| >= 48° — Norway, Patagonia, Alaska, Greenland, NZ South Island).
+fn glacial_fjord_delta_m(
+    n: vec3<f32>,
+    abs_lat: f32,
+    raw_elev: f32,
+    slope_norm: f32,
+    seed_off: vec3<f32>,
+    fine_lod: f32,
+) -> f32 {
+    let fjord_lat = smoothstep(48.0, 62.0, abs_lat);
+    if (fjord_lat <= 0.001) {
+        return 0.0;
+    }
+    let coast_band = smoothstep(-460.0, -85.0, raw_elev) * (1.0 - smoothstep(230.0, 660.0, raw_elev));
+    if (coast_band <= 0.001) {
+        return 0.0;
+    }
+    let region = smoothstep(-0.22, 0.44, sat_fbm3(n * 4.8 + seed_off));
+    let mountain_coast = 0.28 + 0.72 * smoothstep(0.06, 0.34, slope_norm);
+    let strength = fjord_lat * coast_band * region * mountain_coast;
+    if (strength <= 0.002) {
+        return 0.0;
+    }
+
+    // Domain-warp sphere coords so fjord valleys wind & branch organically rather than straight gridlines.
+    let warp = vec3<f32>(
+        sat_noise3(n * 34.0 + seed_off),
+        sat_noise3(n * 34.0 + seed_off + vec3<f32>(11.3, 5.7, 2.9)),
+        sat_noise3(n * 34.0 + seed_off + vec3<f32>(4.1, 13.9, 8.3)),
+    );
+    let q = n + warp * 0.011;
+
+    // Zero-set of 3D noise forms a natural web of narrow, sinuous, branching fjord channels!
+    let ch1 = 1.0 - smoothstep(0.0, 0.24, abs(sat_noise3(q * 58.0 + seed_off * 0.7)));
+    let ch2 = (1.0 - smoothstep(0.0, 0.22, abs(sat_noise3(q * 124.0 + seed_off * 1.3 + vec3<f32>(7.1, 2.3, 9.7)))))
+        * fine_lod;
+    let fjord_cut = max(ch1, ch2 * 0.72);
+
+    // Offshore rocky skerry islands & coastal archipelagos hugging fjord mouths.
+    let skerry = smoothstep(0.16, 0.60, sat_fbm3(q * 92.0 + seed_off * 1.1));
+    return (skerry * 270.0 * (1.0 - fjord_cut * 0.85) - fjord_cut * 440.0) * strength;
+}
+
+// Per-pixel organic shoreline perturbation for mesh highland lakes so 1-hex circles and
+// 3-hex pills break into natural irregular lakes with bays, coves, and points at L7, L8 & L9!
+fn highland_lake_fractal_delta_m(
+    n: vec3<f32>,
+    base_lake_sdf: f32,
+    seed_off: vec3<f32>,
+    fine_lod: f32,
+) -> f32 {
+    let band = 1.0 - smoothstep(45.0, 260.0, abs(base_lake_sdf));
+    if (band <= 0.001) {
+        return 0.0;
+    }
+    let warp = vec3<f32>(
+        sat_noise3(n * 28.0 + seed_off + vec3<f32>(6.3, 1.9, 10.4)),
+        sat_noise3(n * 28.0 + seed_off + vec3<f32>(12.1, 7.4, 3.2)),
+        sat_noise3(n * 28.0 + seed_off + vec3<f32>(3.8, 14.5, 8.7)),
+    );
+    let q = n + warp * 0.013;
+    let wave = sat_fbm3(q * 48.0 + seed_off * 0.85) * 0.68
+        + sat_noise3(q * 112.0 + seed_off * 1.4) * 0.32 * fine_lod;
+    return wave * 95.0 * band;
+}
+
+// Per-pixel Finnish / Ukhwatha Shield glacial-scour lakelands on flat, humid high-latitude
+// continental shields (`48°–74°`, low/mid elevation, gentle slope): uses `min(...)` suitability
+// gating (never 5-way product collapse!) + two glacial basin scales (medium lakes + fine clusters).
+fn glacial_lakeland_sdf_m(
+    n: vec3<f32>,
+    abs_lat: f32,
+    eff_elev: f32,
+    rain_mm: f32,
+    temp_c: f32,
+    slope_norm: f32,
+    seed_off: vec3<f32>,
+    fine_lod: f32,
+) -> f32 {
+    let shield_lat = smoothstep(46.0, 56.0, abs_lat) * (1.0 - smoothstep(70.0, 77.0, abs_lat));
+    let shield_elev = smoothstep(22.0, 80.0, eff_elev) * (1.0 - smoothstep(320.0, 680.0, eff_elev));
+    let shield_flat = 1.0 - smoothstep(0.14, 0.34, slope_norm);
+    let shield_wet = smoothstep(260.0, 480.0, rain_mm) * smoothstep(-8.0, -1.0, temp_c);
+    let phys_ok = min(min(shield_lat, shield_elev), min(shield_flat, shield_wet));
+    if (phys_ok <= 0.005) {
+        return -500.0;
+    }
+
+    let reg_mask = smoothstep(-0.18, 0.26, sat_fbm3(n * 6.2 + seed_off + vec3<f32>(21.7, 8.3, 14.9)));
+    let lake_zone = phys_ok * reg_mask;
+    if (lake_zone <= 0.005) {
+        return -500.0;
+    }
+
+    // Gently sheared coordinates align glacial-scour basins along a regional NW-SE ice-flow axis
+    // with domain-warped bays, peninsulas, and forested lake islands (Finland / Ukhwatha Shield).
+    let sheared = vec3<f32>(
+        n.x * 1.75 + n.z * 0.55,
+        n.y * 1.15,
+        n.z * 0.78 - n.x * 0.55,
+    );
+    let lw = vec3<f32>(
+        sat_noise3(n * 42.0 + seed_off + vec3<f32>(3.1, 9.7, 15.2)),
+        sat_noise3(n * 42.0 + seed_off + vec3<f32>(14.3, 2.1, 7.8)),
+        sat_noise3(n * 42.0 + seed_off + vec3<f32>(6.9, 17.4, 4.3)),
+    );
+    let ql = sheared + lw * 0.013;
+
+    // Two-scale glacial scour: medium basins (15–35 km) + clustered fine shield lakes (3–15 km).
+    let med_val = sat_fbm3(ql * 36.0 + seed_off * 0.8);
+    let med_sdf = (med_val - mix(0.95, 0.41, lake_zone)) * 320.0;
+
+    let fine_val = sat_noise3(ql * 84.0 + seed_off * 1.4) * 0.70
+        + sat_noise3(ql * 168.0 + seed_off * 2.1) * 0.30 * fine_lod;
+    let fine_sdf = (fine_val - mix(0.95, 0.44, lake_zone)) * 240.0;
+
+    return max(med_sdf, fine_sdf);
+}
+
+// Smooth, continuous physical Earth-like Satellite land albedo (ZERO discrete integer biome steps!).
 fn satellite_land_albedo(
     n: vec3<f32>,
     lat_deg: f32,
@@ -296,37 +448,55 @@ fn satellite_land_albedo(
     temp_c: f32,
     rain_mm: f32,
     slope_norm: f32,
+    current_c: f32,
 ) -> vec3<f32> {
     let detail = sat_fbm3(n * 22.0);
     let micro = sat_fbm3(n * 68.0);
     let abs_lat = abs(lat_deg);
 
-    // Continuous Köppen moisture sufficiency ratio (eliminates hard biome boundaries & fake rings).
-    let aridity_ref = max(20.0 * max(temp_c, 0.0) + 280.0, 260.0);
+    // Continuous Köppen moisture sufficiency ratio (eliminates hard biome boundaries & hex bands).
+    let aridity_ref = max(20.0 * max(temp_c, 0.0) + 260.0, 240.0);
     let moist = (rain_mm + detail * 95.0 + micro * 35.0) / aridity_ref;
     let warmth = smoothstep(5.0, 23.0, temp_c);
 
     // 1. Arid desert -> semi-arid steppe/savanna -> lush temperate deciduous forest -> rainforest.
-    //    Calibrated to real Earth (Köppen `moist = rain / p_thresh`):
-    //      < 0.50 -> true desert (Sahara/Arabia/Gobi), 0.50..0.84 -> steppe/savanna,
-    //      0.84+  -> lush green temperate broadleaf forest (London/Paris/Berlin ~600 mm/yr!).
-    let hot_desert = mix(srgb(0.80, 0.71, 0.51), srgb(0.73, 0.60, 0.42), 0.5 + 0.45 * detail);
-    let cool_desert = mix(srgb(0.70, 0.65, 0.52), srgb(0.63, 0.57, 0.45), 0.5 + 0.45 * detail);
+    let hot_desert = mix(srgb(0.81, 0.70, 0.49), srgb(0.74, 0.58, 0.39), 0.5 + 0.45 * detail);
+    let cool_desert = mix(srgb(0.71, 0.65, 0.51), srgb(0.63, 0.56, 0.44), 0.5 + 0.45 * detail);
     let desert_col = mix(cool_desert, hot_desert, warmth);
 
-    let steppe_col = mix(srgb(0.55, 0.59, 0.36), srgb(0.62, 0.60, 0.34), warmth)
+    // Distinct olive-golden Savanna vs. grassy olive-wheat Steppe vs. sage Mediterranean!
+    let savanna_col = mix(srgb(0.51, 0.56, 0.27), srgb(0.60, 0.60, 0.29), 0.5 + 0.4 * detail)
         * (0.95 + 0.09 * micro);
+    let steppe_col = mix(srgb(0.47, 0.55, 0.32), srgb(0.56, 0.59, 0.36), 0.5 + 0.4 * detail)
+        * (0.95 + 0.09 * micro);
+    let med_col = mix(srgb(0.41, 0.49, 0.28), srgb(0.52, 0.53, 0.32), 0.5 + 0.4 * detail)
+        * (0.95 + 0.08 * micro);
 
     // Sunlit Western/Central Europe temperate deciduous broadleaf forest & fertile meadows.
-    let temp_forest = mix(srgb(0.28, 0.48, 0.21), srgb(0.43, 0.57, 0.26), 0.48 + 0.42 * detail)
+    let temp_forest = mix(srgb(0.27, 0.48, 0.21), srgb(0.42, 0.57, 0.26), 0.48 + 0.42 * detail)
         * (0.94 + 0.10 * micro);
-    let rainforest = mix(srgb(0.14, 0.36, 0.15), srgb(0.20, 0.42, 0.18), 0.5 + 0.40 * detail)
+    let rainforest = mix(srgb(0.13, 0.35, 0.14), srgb(0.19, 0.41, 0.17), 0.5 + 0.40 * detail)
         * (0.95 + 0.09 * micro);
 
-    var veg = mix(desert_col, steppe_col, smoothstep(0.38, 0.72, moist));
-    veg = mix(veg, temp_forest, smoothstep(0.66, 1.12, moist));
-    let tropical_weight = smoothstep(1.35, 2.15, moist) * smoothstep(15.0, 22.0, temp_c);
+    let grass_base = mix(steppe_col, savanna_col, smoothstep(14.0, 22.0, temp_c));
+    var veg = mix(desert_col, grass_base, smoothstep(0.32, 0.64, moist));
+    veg = mix(veg, temp_forest, smoothstep(0.58, 1.04, moist));
+    let tropical_weight = smoothstep(1.30, 2.05, moist) * smoothstep(15.0, 22.0, temp_c);
     veg = mix(veg, rainforest, tropical_weight);
+
+    // Smooth, continuous Mediterranean chaparral & outer-tropical Savanna weighting (zero hex edges!).
+    let med_lat = smoothstep(27.0, 32.5, abs_lat + detail * 2.5)
+        * (1.0 - smoothstep(41.0, 47.0, abs_lat + detail * 2.5));
+    let med_dry_summer = (1.0 - smoothstep(-0.3, 1.2, current_c))
+        * smoothstep(0.55, 0.90, moist)
+        * (1.0 - smoothstep(1.35, 1.85, moist));
+    veg = mix(veg, med_col, clamp(med_lat * med_dry_summer * 0.62, 0.0, 0.62));
+
+    let sav_lat = smoothstep(6.0, 12.5, abs_lat + detail * 2.5)
+        * (1.0 - smoothstep(20.0, 26.5, abs_lat + detail * 2.5));
+    let sav_moist = smoothstep(0.55, 0.95, moist) * (1.0 - smoothstep(1.35, 1.95, moist));
+    let sav_warm = smoothstep(17.0, 21.5, temp_c);
+    veg = mix(veg, savanna_col, clamp(sav_lat * sav_moist * sav_warm * 0.52, 0.0, 0.52));
 
     // 2. Cold high-latitude zones: Boreal Taiga -> Mossy Tundra -> Polar Ice Cap.
     let taiga_col = mix(srgb(0.20, 0.35, 0.21), srgb(0.27, 0.40, 0.24), 0.5 + 0.4 * detail);
@@ -362,26 +532,93 @@ fn satellite_land_albedo(
     return col;
 }
 
-// Canonical textbook Köppen-Geiger climate classification map colors.
-fn koppen_map_color(biome_id: u32) -> vec3<f32> {
-    switch biome_id {
-        case 1u:  { return srgb(0.00, 0.00, 0.85); } // Af
-        case 2u:  { return srgb(0.00, 0.47, 1.00); } // Am
-        case 3u:  { return srgb(0.27, 0.67, 0.98); } // Aw
-        case 4u:  { return srgb(0.96, 0.14, 0.08); } // BWh
-        case 5u:  { return srgb(0.98, 0.58, 0.56); } // BWk
-        case 6u:  { return srgb(0.94, 0.64, 0.10); } // BSh
-        case 7u:  { return srgb(0.97, 0.85, 0.42); } // BSk
-        case 8u:  { return srgb(0.95, 0.95, 0.15); } // Csa
-        case 9u:  { return srgb(0.75, 0.96, 0.32); } // Cfa
-        case 10u: { return srgb(0.42, 0.95, 0.32); } // Cfb
-        case 11u: { return srgb(0.08, 0.92, 0.92); } // Dfa
-        case 12u: { return srgb(0.22, 0.72, 0.92); } // Dfb
-        case 13u: { return srgb(0.06, 0.49, 0.49); } // Dfc
-        case 14u: { return srgb(0.68, 0.68, 0.68); } // ET
-        case 15u: { return srgb(0.92, 0.95, 0.99); } // EF
-        default:  { return srgb(0.84, 0.89, 0.93); } // Ocean neutral
-    }
+// Smooth, continuous per-pixel Britannica Vegetation Zones Atlas (ZERO hex boundaries!).
+// Computes smooth ecological ecotones directly from interpolated temperature, rainfall,
+// elevation, latitude, and ocean current anomaly with subtle organic 3D fBm curvature.
+fn biome_atlas_color(
+    n: vec3<f32>,
+    abs_lat: f32,
+    elev: f32,
+    temp_c: f32,
+    rain_mm: f32,
+    current_c: f32,
+    seed_off: vec3<f32>,
+) -> vec3<f32> {
+    let w_macro = sat_fbm3(n * 14.0 + seed_off * 0.5);
+    let w_fine  = sat_fbm3(n * 38.0 + seed_off * 0.9);
+    let organic = w_macro * 0.72 + w_fine * 0.28;
+
+    let lat_w  = abs_lat + organic * 2.8;
+    let temp_w = temp_c + organic * 1.4;
+    let rain_w = max(rain_mm + organic * 120.0, 10.0);
+    let p_thresh = max(20.0 * max(temp_w, 0.0) + 260.0, 240.0);
+    let aridity = rain_w / p_thresh;
+
+    // Britannica Vegetation Zones palette (matches floating legend swatches 1-to-1)
+    let c_rainforest = srgb(0.102, 0.478, 0.263); // #1A7A43
+    let c_monsoon    = srgb(0.176, 0.620, 0.349); // #2D9E59
+    let c_savanna    = srgb(0.898, 0.710, 0.345); // #E5B558
+    let c_hot_des    = srgb(0.910, 0.608, 0.357); // #E89B5B
+    let c_cold_des   = srgb(0.969, 0.843, 0.725); // #F7D7B9
+    let c_semidesert = srgb(0.984, 0.878, 0.482); // #FBE07B
+    let c_steppe     = srgb(0.953, 0.961, 0.847); // #F3F5D8
+    let c_med        = srgb(0.953, 0.576, 0.145); // #F39325
+    let c_subtrop    = srgb(0.376, 0.745, 0.486); // #60BE7C
+    let c_atlantic   = srgb(0.278, 0.702, 0.384); // #47B362
+    let c_central    = srgb(0.525, 0.780, 0.557); // #86C78E
+    let c_eastern    = srgb(0.729, 0.878, 0.769); // #BAE0C4
+    let c_boreal     = srgb(0.573, 0.659, 0.325); // #92A853
+    let c_tundra     = srgb(0.608, 0.525, 0.737); // #9B86BC
+    let c_ice        = srgb(0.957, 0.969, 0.980); // #F4F7FA
+    let c_montane    = srgb(0.463, 0.494, 0.212); // #767E36
+
+    // 1. Humid Forest Base Spectrum: Boreal/Taiga -> Eastern/Central/Atlantic Mixed -> Subtropical -> Monsoon -> Rainforest
+    let temp_mix_dry = mix(c_eastern, c_central, smoothstep(0.95, 1.45, aridity));
+    let temp_forest = mix(temp_mix_dry, c_atlantic, smoothstep(1.30, 1.95, aridity));
+    var col = mix(c_boreal, temp_forest, smoothstep(1.0, 6.5, temp_w));
+    col = mix(col, c_subtrop, smoothstep(13.5, 19.0, temp_w) * smoothstep(1.05, 1.55, aridity));
+
+    // Tropical Rainforest & Monsoon smoothly centered around wet equatorial & outer-tropical belts
+    let trop_warm = smoothstep(18.5, 23.0, temp_w);
+    let monsoon_t = trop_warm * smoothstep(1100.0, 1550.0, rain_w);
+    let rainf_t   = trop_warm * smoothstep(1550.0, 2100.0, rain_w) * (1.0 - smoothstep(11.0, 17.5, lat_w));
+    col = mix(col, c_monsoon, monsoon_t);
+    col = mix(col, c_rainforest, rainf_t);
+
+    // 2. Tropical Savanna (warm outer tropics with seasonal rainfall below monsoon threshold)
+    let sav_lat = smoothstep(6.5, 13.0, lat_w) * (1.0 - smoothstep(21.0, 28.0, lat_w));
+    let sav_t = trop_warm * smoothstep(0.52, 0.88, aridity) * (1.0 - smoothstep(1180.0, 1650.0, rain_w));
+    col = mix(col, c_savanna, clamp(max(sav_t * 0.85, sav_lat * sav_t), 0.0, 1.0));
+
+    // 3. Mediterranean Scrub & Forest (warm-temperate dry-summer west coasts 28°..45°)
+    let med_lat = smoothstep(27.5, 32.5, lat_w) * (1.0 - smoothstep(42.0, 47.5, lat_w));
+    let med_cur = 1.0 - smoothstep(-0.3, 1.2, current_c);
+    let med_rain = smoothstep(0.55, 0.90, aridity) * (1.0 - smoothstep(820.0, 1250.0, rain_w));
+    let med_warm = smoothstep(9.0, 14.5, temp_w);
+    col = mix(col, c_med, clamp(med_lat * med_cur * med_rain * med_warm, 0.0, 1.0));
+
+    // 4. Grass Steppe -> Semidesert -> Cold/Hot Desert
+    let hot_dry = smoothstep(14.0, 20.5, temp_w);
+    let steppe_band = mix(c_steppe, c_semidesert, hot_dry);
+    let desert_band = mix(c_cold_des, c_hot_des, hot_dry);
+    col = mix(steppe_band, col, smoothstep(0.72, 1.08, aridity));
+    col = mix(desert_band, col, smoothstep(0.36, 0.62, aridity));
+
+    // 5. Montane (Alpine Forest & Meadow on high mountain belts outside polar caps)
+    let montane_elev = 2300.0 - 1100.0 * smoothstep(15.0, 58.0, lat_w) + organic * 180.0;
+    let montane_t = smoothstep(montane_elev - 220.0, montane_elev + 260.0, elev)
+        * (1.0 - smoothstep(60.0, 67.0, lat_w));
+    col = mix(col, c_montane, montane_t);
+
+    // 6. Polar Tundra & Ice Sheet / Glaciers
+    let tundra_t = smoothstep(-0.5, -5.5, temp_w);
+    col = mix(col, c_tundra, tundra_t);
+    let ice_t = max(
+        smoothstep(-7.0, -12.5, temp_w),
+        smoothstep(71.5, 76.5, lat_w) * smoothstep(-3.0, -7.5, temp_w),
+    );
+    col = mix(col, c_ice, ice_t);
+    return col;
 }
 
 fn rainfall_heatmap(rain_mm: f32) -> vec3<f32> {
@@ -461,20 +698,41 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let visual_mode = u32(u.visual_params.x + 0.5);
-    let elev = in.elevation - u.visual_params.y;
+    let raw_elev = in.elevation - u.visual_params.y;
     let show_plate_bounds = u.visual_params.z > 0.5;
     let sci_overlay = u32(u.brush_viewport.y + 0.5);
 
     let lat_deg = in.lat_lon.x * (180.0 / PI);
     let lon_deg = in.lat_lon.y * (180.0 / PI);
+    let abs_lat = abs(lat_deg);
     let rain_mm = in.climate_meta.x;
     let temp_c = in.climate_meta.y;
-    let biome_id = u32(clamp(in.climate_meta.z + 0.5, 0.0, 15.0));
+    let biome_id = u32(clamp(in.climate_meta.z + 0.5, 0.0, 16.0));
     let current_c = in.climate_meta.w;
-    let lake_sdf = in.hydro_meta.x;
+
+    // Seamless per-pixel universal fractal coastlines, island arcs, fjords & Finnish shield lakelands.
+    let slope_norm_base = length(in.slope_en) / 42000.0;
+    let seed_off = u.seed_params.xyz;
+    let fine_lod = 0.45 + 0.55 * smoothstep(1.0, 3.5, u.camera_pos_zoom.w);
+    let coast_delta = universal_coast_delta_m(n, raw_elev, slope_norm_base, seed_off, fine_lod);
+    let fjord_delta = glacial_fjord_delta_m(n, abs_lat, raw_elev, slope_norm_base, seed_off, fine_lod);
+    let elev = raw_elev + coast_delta + fjord_delta;
+
+    let mesh_lake_sdf = in.hydro_meta.x
+        + highland_lake_fractal_delta_m(n, in.hydro_meta.x, seed_off, fine_lod);
+    let lakeland_sdf = glacial_lakeland_sdf_m(
+        n,
+        abs_lat,
+        elev,
+        rain_mm,
+        temp_c,
+        slope_norm_base,
+        seed_off,
+        fine_lod,
+    );
+    let lake_sdf = max(mesh_lake_sdf, lakeland_sdf);
     let lake_fw = max(fwidth(lake_sdf), 1.0);
-    // Highland lakes use a continuous signed waterline field (`water_surface - terrain_elev`),
-    // contouring strictly at `0.0` just like ocean/inland-sea coastlines for smooth natural shores!
+    // Highland & glacial shield lakes share one continuous signed waterline field contoured at 0.0.
     let lake_depth = max(lake_sdf, 0.0);
     let lake_mask = smoothstep(0.0, lake_fw * 0.95, lake_sdf);
     let lake_shore = select(
@@ -559,7 +817,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         sat_ocean = sat_ocean * mix(0.92, 1.07, (sea_hill - 0.68) / 0.52) * (0.97 + 0.05 * sea_tex);
 
         let slope_norm = length(in.slope_en) / 42000.0;
-        let sat_land = satellite_land_albedo(n, lat_deg, elev, temp_c, rain_mm, slope_norm);
+        let sat_land = satellite_land_albedo(n, lat_deg, elev, temp_c, rain_mm, slope_norm, current_c);
 
         // Add subtle procedural micro-relief normal perturbation on hills & mountains for crisp detail.
         let micro_amp = smoothstep(250.0, 2200.0, elev) * 5800.0;
@@ -608,40 +866,53 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             color = mix(t_col * 0.82, t_col * hill, land_mask);
             color = mix(color, paper_ink, coast_stroke * 0.72);
         } else if (sci_overlay == 4u) {
-            // 4: Köppen-Geiger Climate Zones
-            let k_col = koppen_map_color(biome_id);
-            let sea_col = srgb(0.83, 0.89, 0.93);
-            color = mix(sea_col, k_col * mix(0.88, 1.05, hill - 0.68), land_mask);
-            color = mix(color, paper_ink, coast_stroke * 0.78);
-        } else {
-            // 5: 6-Band Prevailing Winds & Warm/Cold Ocean Gyres
+            // 4: Smooth Per-Pixel Britannica Vegetation Zones Atlas (ZERO hex edges!)
+            let k_col = biome_atlas_color(n, abs_lat, elev, temp_c, rain_mm, current_c, seed_off);
+            let sea_col = srgb(0.722, 0.867, 0.949); // Crisp atlas ocean (#B8DDF2)
+            color = mix(sea_col, k_col * mix(0.95, 1.03, hill - 0.68), land_mask);
+            color = mix(color, sea_col, lake_mask * land_mask);
+            let shore_line = max(coast_stroke, lake_shore * land_mask);
+            color = mix(color, srgb(0.32, 0.46, 0.56), shore_line * 0.76);
+        } else if (sci_overlay == 5u) {
+            // 5: Clean `earth.nullschool.net`-style Deep Royal Blue -> Teal -> Emerald -> Lime
+            //    (orange appears ONLY inside extreme cyclone eyes `speed > 0.94`!)
             let w_zonal = in.hydro_meta.z;
             let w_merid = in.hydro_meta.w;
-            let w_speed = clamp(length(vec2<f32>(w_zonal, w_merid)), 0.0, 1.2);
+            let w_speed = clamp(length(vec2<f32>(w_zonal, w_merid)) / 1.15, 0.0, 1.0);
 
-            // Ocean shows warm (coral-orange) vs cold (deep cyan-blue) gyre anomalies.
-            let warm_cur = srgb(0.92, 0.36, 0.20);
-            let neut_cur = srgb(0.24, 0.48, 0.68);
-            let cold_cur = srgb(0.10, 0.25, 0.65);
-            var ocean_cur = neut_cur;
-            if (current_c >= 0.0) {
-                ocean_cur = mix(neut_cur, warm_cur, clamp(current_c / 4.0, 0.0, 1.0));
+            let c_calm   = srgb(0.070, 0.115, 0.440); // Deep royal blue calm
+            let c_breeze = srgb(0.085, 0.245, 0.560); // Clean cobalt-teal
+            let c_strong = srgb(0.100, 0.480, 0.420); // Rich emerald trade/westerlies
+            let c_gale   = srgb(0.240, 0.740, 0.300); // Luminous storm-track green
+            let c_eye    = srgb(0.950, 0.520, 0.160); // Tiny warm eye ONLY at extreme peak
+
+            var w_col = mix(c_calm, c_breeze, smoothstep(0.06, 0.34, w_speed));
+            w_col = mix(w_col, c_strong, smoothstep(0.32, 0.62, w_speed));
+            w_col = mix(w_col, c_gale, smoothstep(0.60, 0.90, w_speed));
+            w_col = mix(w_col, c_eye, smoothstep(0.92, 1.00, w_speed));
+
+            let land_tint = mix(1.0, 0.88 * mix(0.90, 1.06, hill - 0.68), land_mask);
+            color = w_col * land_tint;
+            // Crisp white coastline outlines matching `earth.nullschool.net`.
+            color = mix(color, srgb(0.90, 0.95, 1.0), coast_stroke * 0.85);
+        } else {
+            // 6: Ocean Currents & Sea-Surface Thermal Anomaly
+            //    Deep midnight-navy basin tinted cool cyan-blue for cold currents and warm
+            //    amber-crimson for warm western boundary currents, with crisp dark slate land.
+            let t_anom = clamp(current_c / 4.8, -1.0, 1.0);
+            let sea_cold = srgb(0.045, 0.220, 0.460);
+            let sea_mid  = srgb(0.055, 0.115, 0.265);
+            let sea_warm = srgb(0.460, 0.155, 0.145);
+
+            var sea_col = sea_mid;
+            if (t_anom < 0.0) {
+                sea_col = mix(sea_mid, sea_cold, smoothstep(0.05, 0.95, -t_anom));
             } else {
-                ocean_cur = mix(neut_cur, cold_cur, clamp(-current_c / 4.0, 0.0, 1.0));
+                sea_col = mix(sea_mid, sea_warm, smoothstep(0.05, 0.95, t_anom));
             }
-
-            // Land shows Easterly (teal-blue) vs Westerly (ochre-gold) wind jet intensity.
-            let east_jet = srgb(0.20, 0.62, 0.70);
-            let west_jet = srgb(0.88, 0.68, 0.24);
-            let land_wind = mix(east_jet, west_jet, smoothstep(-0.25, 0.25, w_zonal)) * (0.65 + 0.45 * w_speed);
-
-            // Animated-style streamline bands aligned with wind vector phase.
-            let phase = (lon_deg * w_merid - lat_deg * w_zonal) * 0.45;
-            let stripe = smoothstep(0.72, 0.96, abs(sin(phase))) * w_speed * 0.28;
-
-            color = mix(ocean_cur, land_wind * hill, land_mask);
-            color = mix(color, srgb(0.98, 0.98, 0.98), stripe);
-            color = mix(color, paper_ink, coast_stroke * 0.75);
+            let land_col = srgb(0.145, 0.165, 0.200) * mix(0.82, 1.12, hill - 0.68);
+            color = mix(sea_col, land_col, land_mask);
+            color = mix(color, srgb(0.88, 0.94, 1.0), coast_stroke * 0.85);
         }
     }
 

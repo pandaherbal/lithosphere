@@ -119,17 +119,17 @@ impl WilsonStatus {
 /// Starting geological history mode when generating or randomizing a planet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorldStartMode {
-    /// Starts fresh at `0.0 Myr` with dispersed proto-continents (fastest seed browsing).
+    /// Starts fresh at `0.0 Myr` with dispersed proto-continents (instant seed browsing).
+    #[default]
     Fresh0Myr,
     /// Starts from the exact same dispersed continents as `Fresh (0 Myr)` and pre-simulates
     /// `60 Myr` of gentle tectonic drift in the backend so realistic mountain ranges, trenches,
-    /// and volcanic arcs are already formed out of the box!
-    #[default]
+    /// and volcanic arcs are already formed out of the box.
     Mature60Myr,
 }
 
 impl WorldStartMode {
-    pub const ALL: [Self; 2] = [Self::Mature60Myr, Self::Fresh0Myr];
+    pub const ALL: [Self; 2] = [Self::Fresh0Myr, Self::Mature60Myr];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -148,7 +148,7 @@ pub struct TectonicConfig {
     pub continental_ratio: f32,
     /// Simulation time step per tick in millions of years (0.5..=5.0 Myr, default 2.0 Myr).
     pub dt_myr: f32,
-    /// Starting tectonic history (`Mature60Myr` default or `Fresh0Myr`).
+    /// Starting tectonic history (`Fresh0Myr` default or `Mature60Myr`).
     #[serde(default)]
     pub start_mode: WorldStartMode,
 }
@@ -159,7 +159,7 @@ impl Default for TectonicConfig {
             plate_count: 18,
             continental_ratio: 0.32,
             dt_myr: 2.0,
-            start_mode: WorldStartMode::Mature60Myr,
+            start_mode: WorldStartMode::Fresh0Myr,
         }
     }
 }
@@ -169,6 +169,14 @@ impl TectonicConfig {
     pub fn fresh() -> Self {
         Self {
             start_mode: WorldStartMode::Fresh0Myr,
+            ..Self::default()
+        }
+    }
+
+    /// Returns default tectonics with `60 Myr` of gentle backend tectonic warmup.
+    pub fn mature() -> Self {
+        Self {
+            start_mode: WorldStartMode::Mature60Myr,
             ..Self::default()
         }
     }
@@ -212,12 +220,53 @@ pub struct MantleHotspot {
     pub strength_m_per_myr: f32,
 }
 
+/// Geological archetype of a tracked volcanic mountain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolcanoKind {
+    /// Steep conical subduction/rift peak (Mt. Fuji, Cotopaxi, Kilimanjaro, Rainier).
+    Stratovolcano,
+    /// Broad towering oceanic hotspot dome (Mauna Kea, Tenerife).
+    ShieldVolcano,
+    /// Collapsed continental supervolcano with raised rim and central crater basin (Yellowstone, Toba).
+    Caldera,
+}
+
+impl VolcanoKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stratovolcano => "Stratovolcano",
+            Self::ShieldVolcano => "Shield Volcano",
+            Self::Caldera => "Caldera",
+        }
+    }
+}
+
+/// Activity state of a tracked volcano (drifting off a hotspot/arc turns it Dormant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolcanoActivity {
+    Active,
+    Dormant,
+}
+
+/// A tracked volcanic mountain riding on a tectonic plate.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Volcano {
+    pub pos: Vec3,
+    pub plate_id: u16,
+    pub kind: VolcanoKind,
+    pub activity: VolcanoActivity,
+    pub peak_elevation_m: f32,
+}
+
 /// Persistent tectonic simulation state stored alongside `PhysicalPlanet`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TectonicState {
     pub config: TectonicConfig,
     pub plates: Vec<TectonicPlate>,
     pub hotspots: Vec<MantleHotspot>,
+    /// Tracked stratovolcanoes, shield volcanoes, and supervolcano calderas.
+    #[serde(default)]
+    pub volcanoes: Vec<Volcano>,
     pub status: WilsonStatus,
     pub frozen: bool,
     pub next_plate_id: u16,
@@ -237,6 +286,7 @@ impl Default for TectonicState {
             config: TectonicConfig::default(),
             plates: Vec::new(),
             hotspots: Vec::new(),
+            volcanoes: Vec::new(),
             status: WilsonStatus::NnrActive,
             frozen: false,
             next_plate_id: 0,
@@ -280,7 +330,8 @@ pub fn initialize_tectonics(
     let major_count = (plate_count * 4 / 10).clamp(4, 8);
     let n = planet.positions.len();
 
-    // 1. Seed plate centers with Fibonacci-sphere distribution + deterministic jitter.
+    // 1. Seed plate centers with Fibonacci-sphere distribution + deterministic jitter,
+    //    and shuffle indices globally so major plates & continents span BOTH hemispheres evenly!
     let mut plates = Vec::with_capacity(plate_count);
     let golden_angle = PI * (3.0 - 5.0_f32.sqrt());
     for i in 0..plate_count {
@@ -311,7 +362,7 @@ pub fn initialize_tectonics(
             total_rot: Quat::IDENTITY,
             omega: Vec3::ZERO,
             mantle_bias,
-            is_major: i < major_count,
+            is_major: false,
             cell_count: 0,
             continental_cells: 0,
             collision_damping: 0.0,
@@ -319,6 +370,40 @@ pub fn initialize_tectonics(
             color_seed,
             cells: vec![PlateCell::empty(); n],
         });
+    }
+
+    // Build a deterministic hemisphere-balanced plate order (interleaving shuffled Northern and
+    // Southern plates) so major plates and continental cratons never bunch strictly in one hemisphere!
+    let mut north_indices: Vec<usize> = (0..plate_count)
+        .filter(|&idx| plates[idx].center.y >= 0.0)
+        .collect();
+    let mut south_indices: Vec<usize> = (0..plate_count)
+        .filter(|&idx| plates[idx].center.y < 0.0)
+        .collect();
+    for bucket in [&mut north_indices, &mut south_indices] {
+        for j in (1..bucket.len()).rev() {
+            let k = rng.random_range(0..=j);
+            bucket.swap(j, k);
+        }
+    }
+    let mut balanced_order = Vec::with_capacity(plate_count);
+    let max_len = north_indices.len().max(south_indices.len());
+    let north_first = rng.random_range(0..2) == 0;
+    for step in 0..max_len {
+        let (first, second) = if north_first {
+            (&north_indices, &south_indices)
+        } else {
+            (&south_indices, &north_indices)
+        };
+        if let Some(&idx) = first.get(step) {
+            balanced_order.push(idx);
+        }
+        if let Some(&idx) = second.get(step) {
+            balanced_order.push(idx);
+        }
+    }
+    for &idx in balanced_order.iter().take(major_count) {
+        plates[idx].is_major = true;
     }
 
     // 2. Assign every icosphere vertex to a plate using domain-warped spherical Voronoi.
@@ -350,16 +435,16 @@ pub fn initialize_tectonics(
     planet.plate_id = plate_ids;
 
     // 3. Seed realistic continental landmasses (~30–35% area) from dispersed craton nuclei
-    //    across the major plates (used by both `Fresh0Myr` and `Mature60Myr`!).
+    //    distributed across BOTH Northern and Southern hemispheres via `balanced_order`!
     let craton_count = (major_count + 2).min(plate_count);
     let mut craton_centers = Vec::with_capacity(craton_count);
-    for plate in plates.iter().take(craton_count) {
+    for &idx in balanced_order.iter().take(craton_count) {
         let offset = Vec3::new(
             rng.random_range(-0.28..=0.28),
             rng.random_range(-0.28..=0.28),
             rng.random_range(-0.28..=0.28),
         );
-        craton_centers.push((plate.center + offset).normalize());
+        craton_centers.push((plates[idx].center + offset).normalize());
     }
 
     let cont_seed = seed.wrapping_add(733);
@@ -462,6 +547,7 @@ pub fn initialize_tectonics(
         config,
         plates,
         hotspots,
+        volcanoes: Vec::new(),
         status: WilsonStatus::NnrActive,
         frozen: false,
         next_plate_id: plate_count as u16,
@@ -474,6 +560,7 @@ pub fn initialize_tectonics(
 
     recount_plates(planet, &mut state);
     compute_force_driven_poles(planet, &mut state, 1.0);
+    seed_initial_volcanoes(planet, &mut state, seed);
     state
 }
 
@@ -510,12 +597,18 @@ pub fn step_tectonics(
             let dq = Quat::from_axis_angle(plate.omega / speed, speed * dt);
             plate.total_rot = (dq * plate.total_rot).normalize();
             plate.center = (dq * plate.center).normalize();
+            for v in &mut state.volcanoes {
+                if v.plate_id == plate.id {
+                    v.pos = (dq * v.pos).normalize();
+                }
+            }
         }
 
         // Age & thermally subside cells directly inside the plate's rigid reference frame.
         let relax_ocean = (0.10 * (dt / 5.0)).clamp(0.0, 0.25);
         let relax_trench = (0.05 * (dt / 5.0)).clamp(0.0, 0.15);
-        let relax_peak = (0.03 * (dt / 5.0)).clamp(0.0, 0.12);
+        let relax_peak = (0.015 * (dt / 5.0)).clamp(0.0, 0.08);
+        let erode_cont = (0.024 * (dt / 5.0)).clamp(0.0, 0.08);
         let relax_shelf = (0.08 * (dt / 5.0)).clamp(0.0, 0.20);
 
         plate.cells.par_iter_mut().for_each(|cell| {
@@ -534,9 +627,15 @@ pub fn step_tectonics(
                     relax_ocean
                 };
                 cell.elevation = (z + (target - z) * rate).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
-            } else if cell.elevation > 4800.0 {
-                // Gravitational collapse & alpine erosion softly relax extreme high-altitude plateaus.
-                cell.elevation -= (cell.elevation - 4800.0) * (relax_peak * 1.35);
+            } else if cell.elevation > 260.0 {
+                // Continuous post-orogenic tectonic denudation (~140 Myr half-life):
+                // Active colliding margins still easily climb to 5,000-8,800 m, while old
+                // inactive ranges wear down into Appalachian/Ural-style hills over 100-300 Myr
+                // instead of accumulating a permanent 360-degree mountain rim!
+                cell.elevation -= (cell.elevation - 260.0) * erode_cont;
+                if cell.elevation > 6500.0 {
+                    cell.elevation -= (cell.elevation - 6500.0) * relax_peak;
+                }
             } else if cell.elevation < -450.0 {
                 cell.elevation += (-450.0 - cell.elevation) * relax_shelf;
             }
@@ -635,6 +734,7 @@ pub fn step_tectonics(
     let mut ref_elev_delta: Vec<(usize, u32, f32)> = Vec::new();
     let mut gap_vertices: Vec<usize> = Vec::new();
     let mut cont_cont_contacts: BTreeMap<(u16, u16), u32> = BTreeMap::new();
+    let mut cont_collision_world: Vec<(usize, f32)> = Vec::new();
     let mut volcanic_arc_world: Vec<(usize, f32)> = Vec::new();
     let mut trench_world: Vec<usize> = Vec::new();
 
@@ -675,9 +775,10 @@ pub fn step_tectonics(
                         };
                         let widx = win.plate_idx as usize;
                         let lidx = lose.plate_idx as usize;
-                        let uplift = 320.0 * intensity * rough;
+                        let uplift = 520.0 * intensity * rough;
                         ref_elev_delta.push((widx, win.ref_cell_idx, uplift));
                         ref_elev_delta.push((lidx, lose.ref_cell_idx, uplift * 0.7));
+                        cont_collision_world.push((i, uplift * 0.42));
 
                         next_plate_idx[i] = widx;
                         next_ref_idx[i] = win.ref_cell_idx;
@@ -699,12 +800,14 @@ pub fn step_tectonics(
                         };
                         let cidx = cont.plate_idx as usize;
                         let oidx = ocean.plate_idx as usize;
-                        let uplift = 260.0 * intensity * rough;
+                        let uplift = 360.0 * intensity * rough;
 
                         // Consume the subducted oceanic cell so oceanic plates truly shrink into trenches!
+                        // Direct shoreline cell gets a softer coastal rise while the main cordillera
+                        // peaks 1-2 rings inland via `volcanic_arc_world` (Andes / Cascades profile).
                         subduct_erase.push((oidx, ocean.ref_cell_idx));
-                        ref_elev_delta.push((cidx, cont.ref_cell_idx, uplift));
-                        volcanic_arc_world.push((i, uplift * 0.50));
+                        ref_elev_delta.push((cidx, cont.ref_cell_idx, uplift * 0.68));
+                        volcanic_arc_world.push((i, uplift * 0.62));
                         trench_world.push(i);
 
                         next_plate_idx[i] = cidx;
@@ -748,6 +851,10 @@ pub fn step_tectonics(
 
     // Resolve divergent gap cells via multi-pass flood from bordering plates so even wide rifts
     // fill symmetrically with fresh `0 Myr` mid-ocean ridge oceanic crust (NEVER continental!).
+    let mut was_gap_cell = vec![false; n];
+    for &gi in &gap_vertices {
+        was_gap_cell[gi] = true;
+    }
     let mut remaining_gaps = gap_vertices;
     for _pass in 0..8 {
         if remaining_gaps.is_empty() {
@@ -806,8 +913,8 @@ pub fn step_tectonics(
             let local_pos = (plate_inv_rots[pidx] * pos).normalize();
             let ref_idx = nearest_vertex_global(&planet.positions, &planet.neighbors, local_pos);
             let ridge_jitter = fbm3(pos * 12.0, noise_seed, 2) * 220.0;
-            let ridge_elev = -2420.0 + ridge_jitter;
-            let fresh_cell = PlateCell::new(CrustType::Oceanic, 0.0, ridge_elev);
+            let elev = -2420.0 + ridge_jitter;
+            let fresh_cell = PlateCell::new(CrustType::Oceanic, 0.0, elev);
 
             state.plates[pidx].cells[ref_idx as usize] = fresh_cell;
             next_plate_idx[i] = pidx;
@@ -815,7 +922,7 @@ pub fn step_tectonics(
             next_plate_id[i] = state.plates[pidx].id;
             next_crust_type[i] = CrustType::Oceanic;
             next_crust_age[i] = 0.0;
-            next_elevation[i] = ridge_elev;
+            next_elevation[i] = elev;
         }
 
         remaining_gaps = still_empty;
@@ -862,18 +969,18 @@ pub fn step_tectonics(
 
                 match (crust_i, crust_j) {
                     (CrustType::Continental, CrustType::Continental) => {
-                        let boost = 240.0 * norm * rough;
+                        let boost = 390.0 * norm * rough;
                         ref_elev_delta.push((idx_i, next_ref_idx[i], boost));
-                        volcanic_arc_world.push((i, boost * 0.40));
+                        volcanic_arc_world.push((i, boost * 0.44));
                         if i < j {
                             let pair = ordered_pair(pid_i, pid_j);
                             *cont_cont_contacts.entry(pair).or_insert(0) += 1;
                         }
                     }
                     (CrustType::Continental, CrustType::Oceanic) => {
-                        let boost = 200.0 * norm * rough;
-                        ref_elev_delta.push((idx_i, next_ref_idx[i], boost));
-                        volcanic_arc_world.push((i, boost * 0.48));
+                        let boost = 280.0 * norm * rough;
+                        ref_elev_delta.push((idx_i, next_ref_idx[i], boost * 0.65));
+                        volcanic_arc_world.push((i, boost * 0.60));
                     }
                     (CrustType::Oceanic, CrustType::Continental) => {
                         ref_elev_delta.push((idx_i, next_ref_idx[i], -280.0 * norm));
@@ -893,21 +1000,129 @@ pub fn step_tectonics(
                 let ridge_target = -2380.0;
                 let dz = (ridge_target - next_elevation[i]) * (0.18 * div_norm).clamp(0.0, 0.35);
                 ref_elev_delta.push((idx_i, next_ref_idx[i], dz));
+            } else if conv < -0.0002 && crust_i == CrustType::Continental && next_elevation[i] > 260.0 {
+                // Divergent / rifted continental margin: thermal subsidence creates flat coastal plains!
+                let passive_rate = (0.10 * (dt / 5.0)).clamp(0.0, 0.22);
+                ref_elev_delta.push((
+                    idx_i,
+                    next_ref_idx[i],
+                    (160.0 - next_elevation[i]) * passive_rate,
+                ));
             }
         }
     }
 
-    // Broaden volcanic mountain arcs & subduction trenches onto adjacent 1-ring neighbors.
+    // 5b. True Passive Continental Margin Relaxation (~80% of real Earth coastlines!):
+    // Any continental shoreline bordering same-plate oceanic crust (no active subduction!)
+    // gradually flattens into Atlantic-style coastal plains & lowlands over ~35-50 Myr,
+    // preventing "bathtub continents" ringed by permanent mountains after 200-500 Myr.
+    let passive_coast_rate = (0.095 * (dt / 5.0)).clamp(0.0, 0.22);
+    for i in 0..n {
+        let idx_i = next_plate_idx[i];
+        if idx_i == usize::MAX || next_crust_type[i] != CrustType::Continental {
+            continue;
+        }
+        let z_i = next_elevation[i];
+        if z_i <= 260.0 {
+            continue;
+        }
+        let mut borders_same_plate_ocean = false;
+        let mut borders_other_plate = false;
+        for &nbr in &planet.neighbors[i] {
+            if nbr == NO_NEIGHBOR {
+                continue;
+            }
+            let j = nbr as usize;
+            let idx_j = next_plate_idx[j];
+            if idx_j == usize::MAX {
+                continue;
+            }
+            if idx_j != idx_i {
+                borders_other_plate = true;
+                break;
+            } else if next_crust_type[j] == CrustType::Oceanic {
+                borders_same_plate_ocean = true;
+            }
+        }
+        if borders_same_plate_ocean && !borders_other_plate {
+            ref_elev_delta.push((idx_i, next_ref_idx[i], (150.0 - z_i) * passive_coast_rate));
+        }
+    }
+
+    // Broaden Himalayan / Tibetan Plateau uplift 2 rings outward across BOTH colliding continents
+    // so continental collisions raise a solid highland belt rather than a hollow double-wall.
+    for &(cell_i, boost) in &cont_collision_world {
+        for &nbr in &planet.neighbors[cell_i] {
+            if nbr != NO_NEIGHBOR {
+                let ni = nbr as usize;
+                let npidx = next_plate_idx[ni];
+                if npidx != usize::MAX && next_crust_type[ni] == CrustType::Continental {
+                    ref_elev_delta.push((npidx, next_ref_idx[ni], boost * 0.58));
+                    for &nbr2 in &planet.neighbors[ni] {
+                        if nbr2 != NO_NEIGHBOR {
+                            let n2 = nbr2 as usize;
+                            let n2pidx = next_plate_idx[n2];
+                            if n2pidx != usize::MAX
+                                && next_crust_type[n2] == CrustType::Continental
+                            {
+                                ref_elev_delta.push((n2pidx, next_ref_idx[n2], boost * 0.24));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Broaden volcanic mountain arcs & continental cordilleras inland (2-3 rings on continents
+    // for realistic 150-350 km wide Andean/Himalayan belts instead of 1-cell coastal walls!).
     for &(cell_i, boost) in &volcanic_arc_world {
         let pidx = next_plate_idx[cell_i];
         if pidx == usize::MAX {
             continue;
         }
+        let is_ocean_arc = next_crust_type[cell_i] == CrustType::Oceanic;
         for &nbr in &planet.neighbors[cell_i] {
             if nbr != NO_NEIGHBOR {
                 let ni = nbr as usize;
                 if next_plate_idx[ni] == pidx {
                     ref_elev_delta.push((pidx, next_ref_idx[ni], boost));
+                    for &nbr2 in &planet.neighbors[ni] {
+                        if nbr2 != NO_NEIGHBOR {
+                            let ni2 = nbr2 as usize;
+                            if ni2 != cell_i && next_plate_idx[ni2] == pidx {
+                                if is_ocean_arc {
+                                    let cluster = 0.50
+                                        + 0.50
+                                            * fbm3(planet.positions[ni2] * 22.0, noise_seed, 2)
+                                                .abs();
+                                    ref_elev_delta.push((
+                                        pidx,
+                                        next_ref_idx[ni2],
+                                        boost * 0.24 * cluster,
+                                    ));
+                                } else if next_crust_type[ni2] == CrustType::Continental {
+                                    // Continental inland cordillera & foothill apron (2nd & 3rd ring).
+                                    ref_elev_delta.push((pidx, next_ref_idx[ni2], boost * 0.42));
+                                    for &nbr3 in &planet.neighbors[ni2] {
+                                        if nbr3 != NO_NEIGHBOR {
+                                            let ni3 = nbr3 as usize;
+                                            if ni3 != ni
+                                                && next_plate_idx[ni3] == pidx
+                                                && next_crust_type[ni3] == CrustType::Continental
+                                            {
+                                                ref_elev_delta.push((
+                                                    pidx,
+                                                    next_ref_idx[ni3],
+                                                    boost * 0.16,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -921,7 +1136,16 @@ pub fn step_tectonics(
                 let npidx = next_plate_idx[ni];
                 if npidx != usize::MAX && npidx != pidx && next_crust_type[ni] == CrustType::Oceanic
                 {
-                    ref_elev_delta.push((npidx, next_ref_idx[ni], -420.0 * (dt / 5.0)));
+                    // Do not carve a deep ocean trench inside a pinched inter-continental bay.
+                    let cont_surround = planet.neighbors[ni]
+                        .iter()
+                        .filter(|&&k| {
+                            k != NO_NEIGHBOR && next_crust_type[k as usize] == CrustType::Continental
+                        })
+                        .count();
+                    if cont_surround < 3 {
+                        ref_elev_delta.push((npidx, next_ref_idx[ni], -420.0 * (dt / 5.0)));
+                    }
                 }
             }
         }
@@ -947,9 +1171,9 @@ pub fn step_tectonics(
                     let cur_z = state.plates[pidx].cells[next_ref_idx[i] as usize].elevation;
                     let crag = 0.55 + 0.45 * (1.0 - fbm3(planet.positions[i] * 18.0, noise_seed, 2).abs());
                     let (raw_boost, cap_m) = if next_crust_type[i] == CrustType::Oceanic {
-                        (hotspot.strength_m_per_myr * dt * falloff * crag, 2200.0)
+                        (hotspot.strength_m_per_myr * dt * falloff * crag * 1.25, 3800.0)
                     } else {
-                        (hotspot.strength_m_per_myr * dt * falloff * crag * 0.30, 2600.0)
+                        (hotspot.strength_m_per_myr * dt * falloff * crag * 0.45, 3600.0)
                     };
                     let boost = if cur_z < cap_m {
                         raw_boost.min(cap_m - cur_z)
@@ -974,9 +1198,9 @@ pub fn step_tectonics(
     for (pidx, ref_idx, dz) in ref_elev_delta {
         let cell = &mut state.plates[pidx].cells[ref_idx as usize];
         if cell.is_occupied() {
-            let effective_dz = if dz > 0.0 && cell.elevation > 2200.0 {
-                let headroom = ((7600.0 - cell.elevation) / 5400.0).clamp(0.0, 1.0);
-                dz * headroom * headroom
+            let effective_dz = if dz > 0.0 && cell.elevation > 3200.0 {
+                let headroom = ((8950.0 - cell.elevation) / 5750.0).clamp(0.0, 1.0);
+                dz * headroom.powf(1.25)
             } else {
                 dz
             };
@@ -993,6 +1217,94 @@ pub fn step_tectonics(
                 next_elevation[i] = c.elevation;
                 next_crust_age[i] = c.age_myr();
                 next_crust_type[i] = c.crust_type();
+            }
+        }
+    }
+
+    // Live Accretionary Wedge / Tethys Suture Closure:
+    // Single O(N) connected-component scan over all sub-sea-level / oceanic cells.
+    // Closes ONLY old oceanic pockets (<= 24 cells) that are genuinely trapped inside an
+    // active continental collision (`cont_cont_contacts`) or already-sutured single-plate
+    // mountain interior — NEVER touching freshly opened divergent rifts (`was_gap_cell` or
+    // young < 15 Myr spreading crust) or open oceans!
+    {
+        let mut visited = vec![false; n];
+        for start in 0..n {
+            if visited[start]
+                || (next_crust_type[start] == CrustType::Continental && next_elevation[start] > 0.0)
+            {
+                continue;
+            }
+            visited[start] = true;
+            let mut comp = vec![start];
+            let mut stack = vec![start];
+            let mut border_elev_sum = 0.0_f32;
+            let mut border_cnt = 0u32;
+            let mut has_young_rift_crust =
+                was_gap_cell[start] || next_crust_age[start] < 15.0;
+            let mut first_border_plate = u16::MAX;
+            let mut has_multiple_border_plates = false;
+            let mut has_colliding_border_pair = false;
+
+            while let Some(u) = stack.pop() {
+                for &nbr in &planet.neighbors[u] {
+                    if nbr == NO_NEIGHBOR {
+                        continue;
+                    }
+                    let ni = nbr as usize;
+                    let is_dry_cont = next_crust_type[ni] == CrustType::Continental
+                        && next_elevation[ni] > 0.0;
+                    if is_dry_cont {
+                        if comp.len() <= 24 {
+                            border_elev_sum += next_elevation[ni];
+                            border_cnt += 1;
+                            let npid = next_plate_id[ni];
+                            if first_border_plate == u16::MAX {
+                                first_border_plate = npid;
+                            } else if npid != first_border_plate {
+                                has_multiple_border_plates = true;
+                                let pair = ordered_pair(first_border_plate, npid);
+                                if cont_cont_contacts.contains_key(&pair) {
+                                    has_colliding_border_pair = true;
+                                }
+                            }
+                        }
+                    } else if !visited[ni] {
+                        visited[ni] = true;
+                        comp.push(ni);
+                        if was_gap_cell[ni] || next_crust_age[ni] < 15.0 {
+                            has_young_rift_crust = true;
+                        }
+                        stack.push(ni);
+                    }
+                }
+            }
+
+            // Never close a divergent/opening rift (young < 15 Myr crust or multi-plate non-colliding gap)!
+            let valid_collision_or_interior =
+                !has_multiple_border_plates || has_colliding_border_pair;
+            if comp.len() <= 24
+                && !has_young_rift_crust
+                && valid_collision_or_interior
+                && border_cnt > 0
+            {
+                let avg_border = border_elev_sum / border_cnt as f32;
+                if avg_border > 500.0 {
+                    let healed_z = (avg_border * 0.72).clamp(420.0, 3600.0);
+                    for &ci in &comp {
+                        let pidx = next_plate_idx[ci];
+                        if pidx != usize::MAX {
+                            let ridx = next_ref_idx[ci] as usize;
+                            let cell = &mut state.plates[pidx].cells[ridx];
+                            if cell.is_occupied() {
+                                cell.kind = CELL_CONTINENTAL;
+                                cell.elevation = healed_z;
+                            }
+                        }
+                        next_crust_type[ci] = CrustType::Continental;
+                        next_elevation[ci] = healed_z;
+                    }
+                }
             }
         }
     }
@@ -1020,6 +1332,18 @@ pub fn step_tectonics(
     planet.crust_age = next_crust_age;
     planet.elevation = display_elev;
     planet.age_myr += dt;
+
+    // 6b. Update tracked volcanic mountains (subduction stratovolcanoes, oceanic shield
+    //     volcanoes & continental supervolcano calderas) and carve their distinctive profiles!
+    update_volcanoes_step(
+        planet,
+        state,
+        &volcanic_arc_world,
+        &next_plate_idx,
+        &next_ref_idx,
+        dt,
+        noise_seed,
+    );
 
     // 7. Continental Collision Damping & Deterministic Plate Suturing.
     recount_plates(planet, state);
@@ -1056,7 +1380,7 @@ pub fn step_tectonics(
 
             let rel_omega = (state.plates[ia].omega - state.plates[ib].omega).length();
             let active_plates = state.active_plate_count();
-            if active_plates > 6 && (contact_myr >= 18.0 || (contact_myr >= 12.0 && rel_omega < 0.004))
+            if active_plates > 6 && (contact_myr >= 16.0 || (contact_myr >= 10.0 && rel_omega < 0.0045))
             {
                 suture_pair = Some((pa, pb));
                 break;
@@ -1214,7 +1538,7 @@ pub fn compute_force_driven_poles(
         let boundary_omega = (torques[idx] / norm) * 0.011;
         let mut target_omega = boundary_omega + plate.mantle_bias;
 
-        target_omega *= 1.0 - plate.collision_damping * 0.65;
+        target_omega *= 1.0 - plate.collision_damping * 0.82;
 
         let speed = target_omega.length();
         const MAX_SPEED: f32 = 0.0085;
@@ -1296,10 +1620,68 @@ fn suture_plates(
 
     // Re-bake the merged plate's rigid reference grid directly from current world state.
     let n = planet.positions.len();
+    for i in 0..n {
+        if planet.plate_id[i] == absorb_id {
+            planet.plate_id[i] = keep_id;
+        }
+    }
+
+    // Tethys-closure healing: when two continents weld together, close any small trapped
+    // oceanic / sub-sea-level pockets (<= 24 cells completely surrounded by the merged
+    // continent) into an uplifted highland suture plateau instead of leaving -2,000 m pits!
+    let mut visited = vec![false; n];
+    for start in 0..n {
+        if visited[start]
+            || planet.plate_id[start] != keep_id
+            || (planet.crust_type[start] == CrustType::Continental && planet.elevation[start] > 0.0)
+        {
+            continue;
+        }
+        visited[start] = true;
+        let mut comp = vec![start];
+        let mut stack = vec![start];
+        let mut touches_open_ocean = false;
+        let mut border_elev_sum = 0.0_f32;
+        let mut border_cnt = 0u32;
+
+        while let Some(u) = stack.pop() {
+            for &nbr in &planet.neighbors[u] {
+                if nbr == NO_NEIGHBOR {
+                    continue;
+                }
+                let ni = nbr as usize;
+                let is_dry_merged_cont = planet.plate_id[ni] == keep_id
+                    && planet.crust_type[ni] == CrustType::Continental
+                    && planet.elevation[ni] > 0.0;
+                if is_dry_merged_cont {
+                    border_elev_sum += planet.elevation[ni];
+                    border_cnt += 1;
+                } else if planet.plate_id[ni] != keep_id {
+                    touches_open_ocean = true;
+                } else if !visited[ni] {
+                    visited[ni] = true;
+                    comp.push(ni);
+                    if comp.len() > 28 {
+                        touches_open_ocean = true;
+                    }
+                    stack.push(ni);
+                }
+            }
+        }
+
+        if !touches_open_ocean && comp.len() <= 24 && border_cnt > 0 {
+            let avg_border = (border_elev_sum / border_cnt as f32).clamp(450.0, 4200.0);
+            let plateau_z = (avg_border * 0.72).clamp(550.0, 3200.0);
+            for &ci in &comp {
+                planet.crust_type[ci] = CrustType::Continental;
+                planet.elevation[ci] = plateau_z;
+            }
+        }
+    }
+
     let mut baked_cells = vec![PlateCell::empty(); n];
     for i in 0..n {
-        if planet.plate_id[i] == keep_id || planet.plate_id[i] == absorb_id {
-            planet.plate_id[i] = keep_id;
+        if planet.plate_id[i] == keep_id {
             baked_cells[i] = PlateCell::new(
                 planet.crust_type[i],
                 planet.crust_age[i],
@@ -1315,6 +1697,11 @@ fn suture_plates(
     state.plates[keep_idx].is_major = true;
 
     state.plates.remove(absorb_idx);
+    for v in &mut state.volcanoes {
+        if v.plate_id == absorb_id {
+            v.plate_id = keep_id;
+        }
+    }
     state
         .pair_collision_myr
         .retain(|&(x, y), _| x != absorb_id && y != absorb_id);
@@ -1400,6 +1787,12 @@ fn rift_supercontinent(
             planet.elevation[i] = split_cells[i].elevation;
         } else if keep_cells[i].is_occupied() {
             planet.elevation[i] = keep_cells[i].elevation;
+        }
+    }
+    for v in &mut state.volcanoes {
+        if v.plate_id == plate_id {
+            let vi = nearest_vertex_global(&planet.positions, &planet.neighbors, v.pos) as usize;
+            v.plate_id = planet.plate_id[vi];
         }
     }
 
@@ -1645,6 +2038,433 @@ fn hash_lattice(x: i32, y: i32, z: i32, seed: u64) -> f32 {
     ((h >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
 }
 
+/// Collects all vertex indices within `max_radius_rad` of `center` using a fast local BFS
+/// starting from `start_idx` (avoids scanning the entire 40k-vertex mesh per volcano).
+fn collect_local_disc(
+    planet: &PhysicalPlanet,
+    start_idx: usize,
+    center: Vec3,
+    max_radius_rad: f32,
+) -> Vec<(usize, f32)> {
+    let cos_limit = max_radius_rad.cos();
+    let mut visited = Vec::with_capacity(96);
+    let mut stack = Vec::with_capacity(64);
+    let mut seen = std::collections::HashSet::with_capacity(96);
+
+    seen.insert(start_idx);
+    stack.push(start_idx);
+
+    while let Some(u) = stack.pop() {
+        let dot = planet.positions[u].dot(center).clamp(-1.0, 1.0);
+        if dot < cos_limit && u != start_idx {
+            continue;
+        }
+        let ang = dot.acos();
+        visited.push((u, ang));
+
+        for &nbr in &planet.neighbors[u] {
+            if nbr != NO_NEIGHBOR {
+                let ni = nbr as usize;
+                if seen.insert(ni) && planet.positions[ni].dot(center) >= cos_limit {
+                    stack.push(ni);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Sculpts a single volcanic edifice (Stratovolcano cone, Shield dome, or Caldera rim + crater)
+/// into both `planet.elevation` and the owning plate's rigid reference `cells`.
+fn sculpt_volcano_edifice(
+    planet: &mut PhysicalPlanet,
+    state: &mut TectonicState,
+    center: Vec3,
+    kind: VolcanoKind,
+    strength_scale: f32,
+    noise_seed: u64,
+    next_plate_idx: Option<&[usize]>,
+    next_ref_idx: Option<&[u32]>,
+) -> f32 {
+    let start_idx = nearest_vertex_global(&planet.positions, &planet.neighbors, center) as usize;
+    let max_radius = match kind {
+        VolcanoKind::Stratovolcano => 0.028,
+        VolcanoKind::ShieldVolcano => 0.036,
+        VolcanoKind::Caldera => 0.032,
+    };
+
+    let disc = collect_local_disc(planet, start_idx, center, max_radius);
+
+    // Map plate_id -> plate index for initial-seed path where `next_plate_idx` is None.
+    let mut id_to_idx: HashMap<u16, usize> = HashMap::new();
+    if next_plate_idx.is_none() {
+        for (idx, p) in state.plates.iter().enumerate() {
+            id_to_idx.insert(p.id, idx);
+        }
+    }
+
+    let mut peak_elev = planet.elevation[start_idx];
+
+    for (vi, ang) in disc {
+        let pos = planet.positions[vi];
+        let crag = 0.80 + 0.35 * (1.0 - fbm3(pos * 26.0, noise_seed, 2).abs());
+        let cur_z = planet.elevation[vi];
+
+        let (dz, cap_m) = match kind {
+            VolcanoKind::Stratovolcano => {
+                let t = (1.0 - ang / max_radius).clamp(0.0, 1.0);
+                // Steep concave stratovolcano cone (Fuji / Rainier / Cotopaxi profile).
+                let profile = t.powf(1.85);
+                let boost = 1450.0 * strength_scale * profile * crag;
+                (boost, 8400.0)
+            }
+            VolcanoKind::ShieldVolcano => {
+                let t = (ang / max_radius).clamp(0.0, 1.0);
+                // Broad, gently sloping basaltic shield dome (Mauna Kea / Tenerife).
+                let profile = (1.0 - t * t).max(0.0).powf(1.35);
+                let boost = 2400.0 * strength_scale * profile * crag;
+                (boost, 3850.0)
+            }
+            VolcanoKind::Caldera => {
+                // Raised volcanic rim around r = 0.017 rad + sunken central crater bowl (< 0.010 rad)
+                // so Priority-Flood hydrology naturally forms crater lakes.
+                let rim_center = 0.0165_f32;
+                let rim_width = 0.0095_f32;
+                let rim_d = (ang - rim_center) / rim_width;
+                let rim = (-0.5 * rim_d * rim_d).exp();
+                let bowl = (1.0 - (ang / 0.0115).clamp(0.0, 1.0)).powf(1.6);
+                let boost = (820.0 * rim * crag - 540.0 * bowl) * strength_scale;
+                (boost, 4600.0)
+            }
+        };
+
+        let applied_dz = if dz > 0.0 {
+            if cur_z >= cap_m {
+                0.0
+            } else {
+                let headroom = ((cap_m - cur_z) / cap_m.max(1000.0)).clamp(0.0, 1.0);
+                (dz * (0.35 + 0.65 * headroom)).min(cap_m - cur_z)
+            }
+        } else {
+            dz
+        };
+
+        if applied_dz.abs() > 0.5 {
+            let new_z = (cur_z + applied_dz).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
+            planet.elevation[vi] = new_z;
+
+            if let (Some(p_idx_map), Some(ref_map)) = (next_plate_idx, next_ref_idx) {
+                let pidx = p_idx_map[vi];
+                if pidx != usize::MAX {
+                    let ridx = ref_map[vi] as usize;
+                    let cell = &mut state.plates[pidx].cells[ridx];
+                    if cell.is_occupied() {
+                        cell.elevation =
+                            (cell.elevation + applied_dz).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
+                    }
+                }
+            } else if let Some(&pidx) = id_to_idx.get(&planet.plate_id[vi]) {
+                let cell = &mut state.plates[pidx].cells[vi];
+                if cell.is_occupied() {
+                    cell.elevation =
+                        (cell.elevation + applied_dz).clamp(MIN_ELEVATION_M, MAX_ELEVATION_M);
+                }
+            }
+
+            if new_z > peak_elev {
+                peak_elev = new_z;
+            }
+        }
+    }
+
+    peak_elev
+}
+
+/// Seeds initial volcanic mountains at `t = 0 Myr`:
+/// - Hotspot `ShieldVolcano` domes on oceanic crust and `Caldera` supervolcanoes on land.
+/// - `Stratovolcano` peaks along elevated continental/plate-margin terrain for immediate
+///   topographic height variation.
+fn seed_initial_volcanoes(planet: &mut PhysicalPlanet, state: &mut TectonicState, seed: u64) {
+    let min_cos = 0.085_f32.cos();
+    let noise_seed = seed.wrapping_add(0x564F_4C43);
+
+    // 1. Seed one active volcano over each initial deep-mantle hotspot.
+    let hotspots = state.hotspots.clone();
+    for hs in hotspots {
+        if state
+            .volcanoes
+            .iter()
+            .any(|v| v.pos.dot(hs.position) > min_cos)
+        {
+            continue;
+        }
+        let vi = nearest_vertex_global(&planet.positions, &planet.neighbors, hs.position) as usize;
+        let kind = if planet.crust_type[vi] == CrustType::Oceanic {
+            VolcanoKind::ShieldVolcano
+        } else {
+            VolcanoKind::Caldera
+        };
+        let strength = if kind == VolcanoKind::ShieldVolcano {
+            1.65
+        } else {
+            1.0
+        };
+        let peak = sculpt_volcano_edifice(
+            planet,
+            state,
+            planet.positions[vi],
+            kind,
+            strength,
+            noise_seed,
+            None,
+            None,
+        );
+        state.volcanoes.push(Volcano {
+            pos: planet.positions[vi],
+            plate_id: planet.plate_id[vi],
+            kind,
+            activity: VolcanoActivity::Active,
+            peak_elevation_m: peak,
+        });
+    }
+
+    // 2. Seed stratovolcanoes along high-relief / convergent continental margins.
+    let n = planet.positions.len();
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
+    for i in 0..n {
+        if planet.crust_type[i] != CrustType::Continental || planet.elevation[i] < 550.0 {
+            continue;
+        }
+        let pid = planet.plate_id[i];
+        let near_boundary = planet.neighbors[i].iter().any(|&nbr| {
+            nbr != NO_NEIGHBOR && planet.plate_id[nbr as usize] != pid
+        });
+        let h = hash_lattice(
+            (planet.positions[i].x * 1000.0) as i32,
+            (planet.positions[i].y * 1000.0) as i32,
+            (planet.positions[i].z * 1000.0) as i32,
+            noise_seed,
+        );
+        let score = planet.elevation[i]
+            + if near_boundary { 900.0 } else { 0.0 }
+            + h * 450.0;
+        candidates.push((i, score));
+    }
+
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let strato_min_cos = 0.11_f32.cos();
+    let mut seeded_strato = 0usize;
+    for (vi, _) in candidates {
+        if seeded_strato >= 12 || state.volcanoes.len() >= 24 {
+            break;
+        }
+        let pos = planet.positions[vi];
+        if state
+            .volcanoes
+            .iter()
+            .any(|v| v.pos.dot(pos) > strato_min_cos)
+        {
+            continue;
+        }
+        let peak = sculpt_volcano_edifice(
+            planet,
+            state,
+            pos,
+            VolcanoKind::Stratovolcano,
+            1.05,
+            noise_seed,
+            None,
+            None,
+        );
+        state.volcanoes.push(Volcano {
+            pos,
+            plate_id: planet.plate_id[vi],
+            kind: VolcanoKind::Stratovolcano,
+            activity: VolcanoActivity::Active,
+            peak_elevation_m: peak,
+        });
+        seeded_strato += 1;
+    }
+}
+
+/// Updates existing tracked volcanoes (Active/Dormant state + active cone growth) and spawns
+/// new volcanic edifices over hotspots and subduction volcanic arcs.
+fn update_volcanoes_step(
+    planet: &mut PhysicalPlanet,
+    state: &mut TectonicState,
+    volcanic_arc_world: &[(usize, f32)],
+    next_plate_idx: &[usize],
+    next_ref_idx: &[u32],
+    dt: f32,
+    noise_seed: u64,
+) {
+    const MAX_VOLCANOES: usize = 42;
+    let hotspot_active_cos = 0.068_f32.cos();
+    let arc_active_cos = 0.055_f32.cos();
+    let spacing_cos = 0.085_f32.cos();
+    let strato_spacing_cos = 0.095_f32.cos();
+    let dt_scale = (dt / 5.0).clamp(0.05, 2.0);
+
+    // Collect positions of active volcanic-arc cells (subsampled if huge) for fast proximity checks.
+    let arc_positions: Vec<Vec3> = volcanic_arc_world
+        .iter()
+        .map(|&(vi, _)| planet.positions[vi])
+        .collect();
+    let hotspots = state.hotspots.clone();
+
+    // 1. Update existing volcanoes: prune subducted ones, refresh Active/Dormant, grow active cones.
+    let existing = std::mem::take(&mut state.volcanoes);
+    let mut kept = Vec::with_capacity(existing.len() + 4);
+
+    for mut v in existing {
+        let vi = nearest_vertex_global(&planet.positions, &planet.neighbors, v.pos) as usize;
+        // If the volcano's crust was subducted into a deep ocean trench, retire it.
+        if planet.plate_id[vi] != v.plate_id && planet.elevation[vi] < -2500.0 {
+            continue;
+        }
+        // Keep plate ownership synced if crust was transferred.
+        v.plate_id = planet.plate_id[vi];
+
+        let near_hotspot = hotspots
+            .iter()
+            .any(|hs| v.pos.dot(hs.position) > hotspot_active_cos);
+        let near_arc = arc_positions
+            .iter()
+            .any(|&ap| v.pos.dot(ap) > arc_active_cos);
+
+        let is_active = match v.kind {
+            VolcanoKind::ShieldVolcano | VolcanoKind::Caldera => near_hotspot,
+            VolcanoKind::Stratovolcano => near_arc || near_hotspot,
+        };
+        v.activity = if is_active {
+            VolcanoActivity::Active
+        } else {
+            VolcanoActivity::Dormant
+        };
+
+        if is_active {
+            let growth = match v.kind {
+                VolcanoKind::Stratovolcano => 0.20 * dt_scale,
+                VolcanoKind::ShieldVolcano => 0.16 * dt_scale,
+                VolcanoKind::Caldera => 0.14 * dt_scale,
+            };
+            let peak = sculpt_volcano_edifice(
+                planet,
+                state,
+                v.pos,
+                v.kind,
+                growth,
+                noise_seed,
+                Some(next_plate_idx),
+                Some(next_ref_idx),
+            );
+            v.peak_elevation_m = peak;
+        } else {
+            v.peak_elevation_m = planet.elevation[vi];
+        }
+
+        kept.push(v);
+    }
+
+    state.volcanoes = kept;
+
+    // 2. Spawn new hotspot volcanoes when the previous edifice has drifted away.
+    for hs in &hotspots {
+        if state.volcanoes.len() >= MAX_VOLCANOES {
+            break;
+        }
+        if state
+            .volcanoes
+            .iter()
+            .any(|v| v.pos.dot(hs.position) > spacing_cos)
+        {
+            continue;
+        }
+        let vi = nearest_vertex_global(&planet.positions, &planet.neighbors, hs.position) as usize;
+        let kind = if planet.crust_type[vi] == CrustType::Oceanic {
+            VolcanoKind::ShieldVolcano
+        } else {
+            VolcanoKind::Caldera
+        };
+        let initial_strength = if kind == VolcanoKind::ShieldVolcano {
+            0.85 * dt_scale.max(0.6)
+        } else {
+            0.65 * dt_scale.max(0.6)
+        };
+        let peak = sculpt_volcano_edifice(
+            planet,
+            state,
+            planet.positions[vi],
+            kind,
+            initial_strength,
+            noise_seed,
+            Some(next_plate_idx),
+            Some(next_ref_idx),
+        );
+        state.volcanoes.push(Volcano {
+            pos: planet.positions[vi],
+            plate_id: planet.plate_id[vi],
+            kind,
+            activity: VolcanoActivity::Active,
+            peak_elevation_m: peak,
+        });
+    }
+
+    // 3. Spawn new subduction-arc stratovolcanoes (up to 2 per step) with clean Poisson spacing.
+    if !volcanic_arc_world.is_empty() && state.volcanoes.len() < MAX_VOLCANOES {
+        let mut arc_cands: Vec<(usize, f32)> = volcanic_arc_world
+            .iter()
+            .copied()
+            .filter(|&(vi, _)| planet.elevation[vi] > -1200.0)
+            .map(|(vi, conv_strength)| {
+                let p = planet.positions[vi];
+                let jitter = hash_lattice(
+                    (p.x * 1000.0) as i32,
+                    (p.y * 1000.0) as i32,
+                    (p.z * 1000.0) as i32,
+                    noise_seed ^ state.step_counter,
+                );
+                (vi, planet.elevation[vi] + conv_strength * 400.0 + jitter * 600.0)
+            })
+            .collect();
+        arc_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut spawned = 0usize;
+        for (vi, _) in arc_cands {
+            if spawned >= 2 || state.volcanoes.len() >= MAX_VOLCANOES {
+                break;
+            }
+            let pos = planet.positions[vi];
+            if state
+                .volcanoes
+                .iter()
+                .any(|v| v.pos.dot(pos) > strato_spacing_cos)
+            {
+                continue;
+            }
+            let peak = sculpt_volcano_edifice(
+                planet,
+                state,
+                pos,
+                VolcanoKind::Stratovolcano,
+                0.75 * dt_scale.max(0.6),
+                noise_seed,
+                Some(next_plate_idx),
+                Some(next_ref_idx),
+            );
+            state.volcanoes.push(Volcano {
+                pos,
+                plate_id: planet.plate_id[vi],
+                kind: VolcanoKind::Stratovolcano,
+                activity: VolcanoActivity::Active,
+                peak_elevation_m: peak,
+            });
+            spawned += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1744,6 +2564,15 @@ mod tests {
             cont_ratio * 100.0
         );
 
+        let north_land = (0..n)
+            .filter(|&i| world.physical.crust_type[i] == CrustType::Continental && world.physical.positions[i].y >= 0.0)
+            .count();
+        let south_land = cont_count.saturating_sub(north_land);
+        assert!(
+            north_land >= cont_count / 5 && south_land >= cont_count / 5,
+            "Expected continents in both hemispheres (north={north_land}, south={south_land}, total={cont_count})"
+        );
+
         for _ in 0..12 {
             world.step_tectonics(4.0);
         }
@@ -1770,8 +2599,8 @@ mod tests {
 
     #[test]
     fn mature_60_myr_warmup_builds_mountains_and_trenches() {
-        let a = World::with_level_and_config(2026_060, 4, TectonicConfig::default());
-        let b = World::with_level_and_config(2026_060, 4, TectonicConfig::default());
+        let a = World::with_level_and_config(2026_060, 4, TectonicConfig::mature());
+        let b = World::with_level_and_config(2026_060, 4, TectonicConfig::mature());
 
         assert_eq!(a.physical.elevation, b.physical.elevation);
         assert_eq!(a.physical.plate_id, b.physical.plate_id);
@@ -1799,5 +2628,147 @@ mod tests {
         assert_eq!(world.tectonics.status, WilsonStatus::Frozen);
         assert_eq!(world.physical.age_myr, 0.0);
         assert_eq!(world.physical.elevation, before);
+    }
+
+    #[test]
+    fn volcanoes_seed_deterministically_rotate_and_create_peak_relief() {
+        let mut a = World::with_level_and_config(2026_0909, 4, TectonicConfig::fresh());
+        let mut b = World::with_level_and_config(2026_0909, 4, TectonicConfig::fresh());
+
+        assert!(
+            !a.tectonics.volcanoes.is_empty(),
+            "Expected initial volcanoes to be seeded at 0 Myr"
+        );
+        assert_eq!(a.tectonics.volcanoes.len(), b.tectonics.volcanoes.len());
+
+        let initial_positions: Vec<Vec3> = a.tectonics.volcanoes.iter().map(|v| v.pos).collect();
+
+        for _ in 0..10 {
+            a.step_tectonics(4.0);
+            b.step_tectonics(4.0);
+        }
+
+        assert_eq!(a.tectonics.volcanoes.len(), b.tectonics.volcanoes.len());
+        for (va, vb) in a.tectonics.volcanoes.iter().zip(b.tectonics.volcanoes.iter()) {
+            assert!((va.pos - vb.pos).length() < 1e-6);
+            assert_eq!(va.kind, vb.kind);
+            assert_eq!(va.activity, vb.activity);
+        }
+
+        // Verify volcanoes physically drifted with their riding plates.
+        let moved_any = a
+            .tectonics
+            .volcanoes
+            .iter()
+            .zip(initial_positions.iter())
+            .any(|(v, &p0)| (v.pos - p0).length() > 1e-3);
+        assert!(moved_any, "Expected volcanoes to rotate with their plates");
+
+        // Verify at least one volcanic edifice sits prominently above sea level.
+        let max_volcano_peak = a
+            .tectonics
+            .volcanoes
+            .iter()
+            .map(|v| v.peak_elevation_m)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_volcano_peak > 1500.0,
+            "Expected prominent volcanic peaks > 1500 m, got {max_volcano_peak}"
+        );
+    }
+
+    #[test]
+    fn continental_collisions_do_not_leave_deep_ocean_pits_inside_mountain_belts() {
+        let mut world = World::with_level_and_config(2026_0101, 4, TectonicConfig::fresh());
+        for _ in 0..35 {
+            world.step_tectonics(4.0);
+        }
+
+        let n = world.physical.positions.len();
+        let mut visited = vec![false; n];
+        let mut trapped_deep_pockets = 0usize;
+        for start in 0..n {
+            if visited[start] || world.physical.elevation[start] > 0.0 {
+                continue;
+            }
+            visited[start] = true;
+            let mut comp = vec![start];
+            let mut stack = vec![start];
+            let mut min_z = world.physical.elevation[start];
+            let mut border_elev_sum = 0.0_f32;
+            let mut border_cnt = 0u32;
+
+            while let Some(u) = stack.pop() {
+                for &nbr in &world.physical.neighbors[u] {
+                    if nbr == NO_NEIGHBOR {
+                        continue;
+                    }
+                    let ni = nbr as usize;
+                    if world.physical.elevation[ni] > 0.0 {
+                        border_elev_sum += world.physical.elevation[ni];
+                        border_cnt += 1;
+                    } else if !visited[ni] {
+                        visited[ni] = true;
+                        comp.push(ni);
+                        min_z = min_z.min(world.physical.elevation[ni]);
+                        stack.push(ni);
+                    }
+                }
+            }
+
+            if comp.len() <= 20 && min_z < -1200.0 && border_cnt > 0 {
+                let avg_border = border_elev_sum / border_cnt as f32;
+                if avg_border > 700.0 {
+                    trapped_deep_pockets += 1;
+                }
+            }
+        }
+        assert_eq!(
+            trapped_deep_pockets, 0,
+            "Found {trapped_deep_pockets} landlocked deep (-1200 m) ocean pockets trapped inside mountain belts"
+        );
+    }
+
+    #[test]
+    fn divergent_continental_rift_opens_ocean_without_stretching_land() {
+        let mut world = World::with_level_and_config(2026_0707, 4, TectonicConfig::fresh());
+        // Find the largest continental plate and force a clean supercontinent rift on it.
+        let largest_pid = world
+            .tectonics
+            .plates
+            .iter()
+            .max_by_key(|p| p.continental_cells)
+            .map(|p| p.id)
+            .expect("Expected at least one plate");
+
+        let rifted = rift_supercontinent(&mut world.physical, &mut world.tectonics, largest_pid, world.seed);
+        assert!(rifted, "Expected rift_supercontinent to split the largest continental plate");
+
+        let cont_before = world
+            .physical
+            .crust_type
+            .iter()
+            .filter(|&&c| c == CrustType::Continental)
+            .count();
+
+        // Drift apart for 20 steps (60 Myr) — the opening rift must birth oceanic crust,
+        // NOT extrude/stretch continental land across the gap!
+        for _ in 0..20 {
+            world.step_tectonics(3.0);
+        }
+
+        let cont_after = world
+            .physical
+            .crust_type
+            .iter()
+            .filter(|&&c| c == CrustType::Continental)
+            .count();
+
+        let growth_ratio = cont_after as f32 / cont_before.max(1) as f32;
+        assert!(
+            growth_ratio <= 1.08,
+            "Divergent rift stretched/extruded continental crust ({cont_before} -> {cont_after}, {:.1}%)",
+            (growth_ratio - 1.0) * 100.0
+        );
     }
 }

@@ -23,7 +23,7 @@ const ROBINSON_PDFE: array<f32, 19> = array<f32, 19>(
     0.6176, 0.6769, 0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761, 1.0000,
 );
 
-// Shared uniform buffer layout matching `PlanetUniforms` in renderer.rs (224 bytes).
+// Shared uniform buffer layout matching `PlanetUniforms` in renderer.rs (240 bytes).
 struct PlanetUniforms {
     view_proj: mat4x4<f32>,
     camera_pos_zoom: vec4<f32>,
@@ -37,6 +37,8 @@ struct PlanetUniforms {
     visual_params: vec4<f32>,
     // x = brush_radius_rad, y = scientific_overlay_id, z = viewport_w_px, w = viewport_h_px
     brush_viewport: vec4<f32>,
+    // x = seed_ox, y = seed_oy, z = seed_oz, w = mesh_level
+    seed_params: vec4<f32>,
 };
 
 @group(0) @binding(0)

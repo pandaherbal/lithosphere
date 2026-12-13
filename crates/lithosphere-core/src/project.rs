@@ -53,7 +53,7 @@ impl Default for ProjectPreferences {
             flat_zoom: 1.0,
             view_mode_id: 0,
             flat_projection: FlatProjection::WebMercator,
-            visual_mode_id: 0, // Google Maps Style default (Phase 5)
+            visual_mode_id: 2, // Earth-like Satellite default
             scientific_overlay_id: 0,
             dark_mode: false,
             show_rivers: true,

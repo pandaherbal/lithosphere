@@ -1,23 +1,28 @@
-//! Cartographic Neo-Brutalism ("Ink & Paper") design system, monochrome vector icons,
-//! left stage rail, collapsible inspector host, and responsive zero-overlap viewport HUD.
+//! Cartographic Neo-Brutalism ("Ink & Paper") design system, top studio bar,
+//! labeled workspace sidebar, and responsive zero-overlap viewport HUD.
 
 pub mod style_export_panel;
 pub mod tectonics_panel;
 pub mod terrain_panel;
+#[allow(dead_code)]
 pub mod world_era_panel;
 
-use crate::app::{ActiveStage, LithosphereApp, ThemeMode, ViewMode};
+use crate::app::{
+    ActiveStage, LithosphereApp, ScientificOverlay, ThemeMode, ViewMode, VisualMode,
+};
 use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, Sense, Shadow, Stroke, Vec2};
-use lithosphere_core::{CrustType, FlatProjection, WilsonStatus, format_lat_lon};
+use lithosphere_core::{
+    CrustType, FlatProjection, PaintBrushTool, WilsonStatus, format_lat_lon,
+};
 
-/// Fixed width of the left stage rail (Section 8).
-pub const STAGE_RAIL_WIDTH: f32 = 48.0;
+/// Fixed width of the unified collapsible workspace sidebar.
+pub const INSPECTOR_WIDTH: f32 = 304.0;
 
-/// Fixed width of the collapsible stage inspector (Section 8).
-pub const INSPECTOR_WIDTH: f32 = 276.0;
+/// Height of the compact top studio bar.
+pub const TOP_BAR_HEIGHT: f32 = 40.0;
 
 /// Viewport width below which the bottom-center Tectonics bar stacks above the bottom HUD row.
-const HUD_STACK_THRESHOLD_PX: f32 = 1080.0;
+const HUD_STACK_THRESHOLD_PX: f32 = 980.0;
 
 /// Resolved color tokens for the active "Ink & Paper" or "Blueprint Dark" theme.
 #[derive(Debug, Clone, Copy)]
@@ -103,12 +108,11 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     let p = ThemePalette::for_mode(mode);
     let mut style = (*ctx.global_style()).clone();
 
-    // Compact desktop proportions (Section 8).
     style.spacing.item_spacing = Vec2::new(7.0, 6.0);
     style.spacing.button_padding = Vec2::new(8.0, 4.0);
     style.spacing.window_margin = Margin::same(8);
     style.spacing.indent = 14.0;
-    style.spacing.slider_width = 128.0;
+    style.spacing.slider_width = 142.0;
     style.spacing.slider_rail_height = 6.0;
 
     let mut visuals = if p.is_dark {
@@ -205,11 +209,11 @@ pub fn inspector_card(
 
 /// High-priority ochre yellow action button (`#F2C14E`) with `#181A1C` ink text and hard `2px 2px 0px` shadow.
 pub fn ochre_action_button(ui: &mut egui::Ui, palette: ThemePalette, label: &str) -> egui::Response {
-    let font_id = egui::FontId::proportional(12.5);
+    let font_id = egui::FontId::proportional(12.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font_id, ThemePalette::ochre_ink());
-    let desired = Vec2::new(galley.size().x + 18.0, 26.0);
+    let desired = Vec2::new(galley.size().x + 16.0, 25.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     let painter = ui.painter();
@@ -220,7 +224,6 @@ pub fn ochre_action_button(ui: &mut egui::Ui, palette: ThemePalette, label: &str
         Vec2::ZERO
     };
 
-    // Hard 2px 2px 0px offset shadow (only on primary action triggers).
     if press_offset == Vec2::ZERO {
         let shadow_rect = rect.translate(Vec2::new(2.0, 2.0));
         painter.rect_filled(shadow_rect, rounding, palette.shadow_color);
@@ -258,7 +261,7 @@ pub fn toggle_chip(
     ui.add(btn)
 }
 
-/// Small phase status badge rendered inside cards for upcoming roadmap controls.
+/// Small status badge rendered inside cards.
 pub fn phase_badge(ui: &mut egui::Ui, palette: ThemePalette, text: &str) {
     egui::Frame::NONE
         .fill(palette.input)
@@ -275,115 +278,211 @@ pub fn phase_badge(ui: &mut egui::Ui, palette: ThemePalette, text: &str) {
         });
 }
 
-/// Renders the fixed 48px left stage rail with monochrome vector icons.
-pub fn show_stage_rail(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) {
-    let rail_frame = egui::Frame::NONE
-        .fill(palette.surface)
-        .inner_margin(Margin::symmetric(6, 10));
+/// Compact metric key/value row used inside collapsible stats cards.
+pub fn metric_row(ui: &mut egui::Ui, palette: ThemePalette, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.0).color(palette.secondary_text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(value)
+                    .monospace()
+                    .size(11.0)
+                    .strong()
+                    .color(palette.ink),
+            );
+        });
+    });
+}
 
-    let panel_resp = egui::Panel::left("lithosphere_stage_rail")
-        .exact_size(STAGE_RAIL_WIDTH)
+// ============================================================================
+// 1. Compact Top Studio Bar (Global File I/O, Map Style, Overlays, Theme)
+// ============================================================================
+
+pub fn show_top_bar(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) {
+    let bar_frame = egui::Frame::NONE
+        .fill(palette.surface)
+        .inner_margin(Margin::symmetric(10, 6));
+
+    let panel_resp = egui::Panel::top("lithosphere_top_bar")
+        .exact_size(TOP_BAR_HEIGHT)
         .resizable(false)
         .show_separator_line(false)
-        .frame(rail_frame)
+        .frame(bar_frame)
         .show(ui, |ui| {
-            let inner_rect = ui.max_rect();
+            let total_w = ui.available_width();
+            let compact_overlays = total_w < 1120.0;
 
-            ui.vertical_centered(|ui| {
-                // Brand emblem: minimal geometric meridian glyph at top of rail.
-                let (emblem_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Brand emblem + title
+                let (emblem_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                 draw_brand_emblem(ui.painter(), emblem_rect, palette);
-
-                ui.add_space(10.0);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(inner_rect.left() + 4.0, ui.cursor().top()),
-                        Pos2::new(inner_rect.right() - 4.0, ui.cursor().top()),
-                    ],
-                    palette.subtle_stroke(),
+                ui.label(
+                    egui::RichText::new("Lithosphere")
+                        .size(13.5)
+                        .strong()
+                        .color(palette.ink),
                 );
-                ui.add_space(10.0);
 
-                // 4 Stage icons: clicking the active stage collapses/expands the inspector.
-                for stage in ActiveStage::ALL {
-                    let is_active = app.active_stage == stage && app.inspector_open;
-                    let is_selected_collapsed = app.active_stage == stage && !app.inspector_open;
-                    let resp = rail_icon_button(
-                        ui,
-                        palette,
-                        is_active,
-                        is_selected_collapsed,
-                        stage.tooltip(),
-                        |painter, rect, stroke_color| draw_stage_icon(painter, rect, stage, stroke_color),
-                    );
-                    if resp.clicked() {
-                        if app.active_stage == stage {
-                            app.inspector_open = !app.inspector_open;
-                        } else {
-                            app.active_stage = stage;
-                            app.inspector_open = true;
-                        }
+                hud_divider(ui, palette);
+
+                // Project File I/O (Open / Save .litho) — always 1 click away!
+                ui.add_enabled_ui(!app.worker_busy, |ui| {
+                    if toggle_chip(ui, palette, "Open", false)
+                        .on_hover_text("Open a saved .litho project")
+                        .clicked()
+                    {
+                        app.load_project_dialog();
                     }
-                    ui.add_space(4.0);
-                }
-            });
+                    if toggle_chip(ui, palette, "Save", false)
+                        .on_hover_text("Save world, edits, climate & camera to .litho")
+                        .clicked()
+                    {
+                        app.save_project_dialog();
+                    }
+                });
 
-            // Bottom utility toggles anchored cleanly inside the bottom inner margin.
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                let theme_tip = match app.theme {
-                    ThemeMode::Paper => "Switch to Blueprint Dark theme",
-                    ThemeMode::BlueprintDark => "Switch to Warm Drafting Paper theme",
-                };
-                let theme_resp = rail_icon_button(
-                    ui,
-                    palette,
-                    app.theme == ThemeMode::BlueprintDark,
-                    false,
-                    theme_tip,
-                    |painter, rect, color| draw_theme_icon(painter, rect, app.theme, color),
+                hud_divider(ui, palette);
+
+                // Global Map Style Switcher (Satellite | Maps | Atlas | Data)
+                ui.label(
+                    egui::RichText::new("STYLE")
+                        .size(9.5)
+                        .strong()
+                        .color(palette.secondary_text),
                 );
-                if theme_resp.clicked() {
-                    app.theme = app.theme.toggled();
-                    apply_theme(ui.ctx(), app.theme);
-                }
-
-                ui.add_space(4.0);
-
-                let guides_resp = rail_icon_button(
-                    ui,
-                    palette,
-                    app.show_layout_guides,
-                    false,
-                    "Toggle Layout Guides (5 deg grid & +/-72 deg polar lines)",
-                    draw_guides_icon,
-                );
-                if guides_resp.clicked() {
-                    app.show_layout_guides = !app.show_layout_guides;
+                for mode in VisualMode::TOP_BAR_ORDER {
+                    let active = app.visual_mode == mode;
+                    if toggle_chip(ui, palette, mode.short_label(), active)
+                        .on_hover_text(mode.label())
+                        .clicked()
+                    {
+                        app.visual_mode = mode;
+                    }
                 }
 
-                ui.add_space(6.0);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(inner_rect.left() + 4.0, ui.cursor().bottom()),
-                        Pos2::new(inner_rect.right() - 4.0, ui.cursor().bottom()),
-                    ],
-                    palette.subtle_stroke(),
-                );
+                // Right-aligned global overlays & theme switcher
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+
+                    // Theme toggle (Paper / Dark)
+                    let theme_label = match app.theme {
+                        ThemeMode::Paper => "Dark",
+                        ThemeMode::BlueprintDark => "Paper",
+                    };
+                    let theme_tip = match app.theme {
+                        ThemeMode::Paper => "Switch to Blueprint Dark theme",
+                        ThemeMode::BlueprintDark => "Switch to Warm Drafting Paper theme",
+                    };
+                    if toggle_chip(ui, palette, theme_label, false)
+                        .on_hover_text(theme_tip)
+                        .clicked()
+                    {
+                        app.theme = app.theme.toggled();
+                        apply_theme(ui.ctx(), app.theme);
+                    }
+
+                    hud_divider(ui, palette);
+
+                    if compact_overlays {
+                        // Compact dropdown popover on narrower windows so nothing ever clips.
+                        let active_count = [
+                            app.show_rivers,
+                            app.show_labels,
+                            app.show_wind_streams,
+                            app.show_ocean_currents,
+                            app.show_plate_boundaries,
+                            app.show_graticule,
+                            app.show_layout_guides,
+                        ]
+                        .into_iter()
+                        .filter(|&b| b)
+                        .count();
+                        ui.menu_button(
+                            egui::RichText::new(format!("Layers ({active_count})"))
+                                .size(11.5)
+                                .color(palette.ink),
+                            |ui| {
+                                ui.checkbox(&mut app.show_rivers, "Vector Rivers");
+                                ui.checkbox(&mut app.show_labels, "Map Labels");
+                                ui.checkbox(&mut app.show_wind_streams, "Animated Winds");
+                                ui.checkbox(&mut app.show_ocean_currents, "Ocean Currents");
+                                ui.checkbox(&mut app.show_plate_boundaries, "Plate Boundaries");
+                                ui.checkbox(&mut app.show_graticule, "Lat/Lon Grid");
+                                ui.checkbox(&mut app.show_layout_guides, "Layout Guides (+/-72 deg)");
+                            },
+                        );
+                    } else {
+                        // Inline single-click overlay chips (right-to-left order!)
+                        if toggle_chip(ui, palette, "Guides", app.show_layout_guides)
+                            .on_hover_text("Toggle drafting dot grid & +/-72 deg polar lines")
+                            .clicked()
+                        {
+                            app.show_layout_guides = !app.show_layout_guides;
+                        }
+                        if toggle_chip(ui, palette, "Grid", app.show_graticule)
+                            .on_hover_text("Toggle latitude / longitude graticule")
+                            .clicked()
+                        {
+                            app.show_graticule = !app.show_graticule;
+                        }
+                        if toggle_chip(ui, palette, "Plates", app.show_plate_boundaries)
+                            .on_hover_text("Overlay tectonic plate boundaries")
+                            .clicked()
+                        {
+                            app.show_plate_boundaries = !app.show_plate_boundaries;
+                        }
+                        if toggle_chip(ui, palette, "Currents", app.show_ocean_currents)
+                            .on_hover_text("Overlay animated warm & cold ocean currents on any map style")
+                            .clicked()
+                        {
+                            app.show_ocean_currents = !app.show_ocean_currents;
+                        }
+                        if toggle_chip(ui, palette, "Winds", app.show_wind_streams)
+                            .on_hover_text("Overlay animated spherical wind streamlines on any map style")
+                            .clicked()
+                        {
+                            app.show_wind_streams = !app.show_wind_streams;
+                        }
+                        if toggle_chip(ui, palette, "Labels", app.show_labels)
+                            .on_hover_text("Toggle map labels (configure categories in Export)")
+                            .clicked()
+                        {
+                            app.show_labels = !app.show_labels;
+                        }
+                        if toggle_chip(ui, palette, "Rivers", app.show_rivers)
+                            .on_hover_text("Toggle vector rivers")
+                            .clicked()
+                        {
+                            app.show_rivers = !app.show_rivers;
+                        }
+                        ui.label(
+                            egui::RichText::new("LAYERS")
+                                .size(9.5)
+                                .strong()
+                                .color(palette.secondary_text),
+                        );
+                    }
+                });
             });
         });
 
-    // Crisp full-height 1.5px vertical ink separator along the true outer right edge of the rail.
+    // Crisp full-width 1.5px ink rule under the top bar.
     let outer = panel_resp.response.rect;
-    let x = outer.right() - 0.75;
+    let y = outer.bottom() - 0.75;
     ui.ctx()
         .layer_painter(panel_resp.response.layer_id)
         .line_segment(
-            [Pos2::new(x, outer.top()), Pos2::new(x, outer.bottom())],
+            [Pos2::new(outer.left(), y), Pos2::new(outer.right(), y)],
             palette.ink_stroke(),
         );
 }
 
-/// Renders the collapsible 276px stage inspector displaying only the active stage.
+// ============================================================================
+// 2. Unified Collapsible Studio Sidebar with Labeled Workspace Tabs
+// ============================================================================
+
 pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) {
     if !app.inspector_open {
         return;
@@ -391,7 +490,7 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
 
     let inspector_frame = egui::Frame::NONE
         .fill(palette.surface)
-        .inner_margin(Margin::symmetric(12, 10));
+        .inner_margin(Margin::symmetric(10, 10));
 
     let panel_resp = egui::Panel::left("lithosphere_inspector")
         .exact_size(INSPECTOR_WIDTH)
@@ -401,25 +500,65 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
         .show(ui, |ui| {
             let panel_rect = ui.max_rect();
 
-            // Stage header bar + collapse button.
+            // Labeled 4-tab workspace bar (Planet | Sculpt | Climate | Export) — zero mystery icons!
+            let tab_gap = 4.0;
+            let tab_w = ((ui.available_width() - tab_gap * 3.0) / 4.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = tab_gap;
+                for stage in ActiveStage::ALL {
+                    let active = app.active_stage == stage;
+                    let text_color = if active { Color32::WHITE } else { palette.ink };
+                    let fill = if active { palette.blue } else { palette.card };
+                    let resp = ui
+                        .add_sized(
+                            [tab_w, 26.0],
+                            egui::Button::new(
+                                egui::RichText::new(stage.tab_label())
+                                    .size(11.5)
+                                    .strong()
+                                    .color(text_color),
+                            )
+                            .fill(fill)
+                            .stroke(palette.ink_stroke())
+                            .corner_radius(CornerRadius::same(5)),
+                        )
+                        .on_hover_text(format!(
+                            "{} — {} (Key {})",
+                            stage.title(),
+                            stage.subtitle(),
+                            stage.shortcut_hint()
+                        ));
+                    if resp.clicked() {
+                        app.active_stage = stage;
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Active workspace title + collapse button
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
                         egui::RichText::new(app.active_stage.title())
-                            .size(15.0)
+                            .size(14.0)
                             .strong()
                             .color(palette.ink),
                     );
                     ui.label(
                         egui::RichText::new(app.active_stage.subtitle())
-                            .size(11.0)
+                            .size(10.5)
                             .color(palette.secondary_text),
                     );
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let close_btn = egui::Button::new(
-                        egui::RichText::new("<<").monospace().size(11.0).color(palette.ink),
+                        egui::RichText::new("<<")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.ink),
                     )
                     .fill(palette.card)
                     .stroke(palette.ink_stroke())
@@ -427,7 +566,7 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
                     .min_size(Vec2::new(26.0, 22.0));
                     if ui
                         .add(close_btn)
-                        .on_hover_text("Collapse Inspector")
+                        .on_hover_text("Collapse sidebar for full-screen viewport")
                         .clicked()
                     {
                         app.inspector_open = false;
@@ -438,8 +577,8 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
             ui.add_space(6.0);
             ui.painter().line_segment(
                 [
-                    Pos2::new(panel_rect.left() + 12.0, ui.cursor().top()),
-                    Pos2::new(panel_rect.right() - 12.0, ui.cursor().top()),
+                    Pos2::new(panel_rect.left() + 10.0, ui.cursor().top()),
+                    Pos2::new(panel_rect.right() - 10.0, ui.cursor().top()),
                 ],
                 palette.subtle_stroke(),
             );
@@ -448,10 +587,10 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match app.active_stage {
-                    ActiveStage::Tectonics => tectonics_panel::show(ui, app, palette),
-                    ActiveStage::TerrainClimate => terrain_panel::show(ui, app, palette),
-                    ActiveStage::WorldEra => world_era_panel::show(ui, app, palette),
-                    ActiveStage::StyleExport => style_export_panel::show(ui, app, palette),
+                    ActiveStage::Planet => tectonics_panel::show(ui, app, palette),
+                    ActiveStage::Sculpt => terrain_panel::show_sculpt(ui, app, palette),
+                    ActiveStage::Climate => terrain_panel::show_climate(ui, app, palette),
+                    ActiveStage::Export => style_export_panel::show(ui, app, palette),
                 });
         });
 
@@ -465,29 +604,138 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
         );
 }
 
-/// Renders the responsive zero-overlap floating HUD pills anchored inside `viewport_rect`.
-///
-/// Layout rules (Section 8):
-/// - Bottom-left: Cursor telemetry pill (`Coord`, `Elev`, `Biome`, `Polity`).
-/// - Bottom-center: Compact Tectonics Playback Bar (visible ONLY in `Tectonics`;
-///   auto-stacks cleanly above the bottom HUD row when viewport width `< 1080px`).
-/// - Bottom-right: View switcher (`Auto | Globe | Flat`), zoom readout/buttons, quick toggles.
+// ============================================================================
+// 3. Responsive Zero-Overlap Floating Viewport HUD
+// ============================================================================
+
 pub fn show_viewport_hud(
     ctx: &egui::Context,
     viewport_rect: Rect,
     app: &mut LithosphereApp,
     palette: ThemePalette,
 ) {
-    let margin = 14.0;
+    let margin = 12.0;
     let stack_tectonics_bar = viewport_rect.width() < HUD_STACK_THRESHOLD_PX;
     let hud_frame = egui::Frame::NONE
         .fill(palette.card)
         .stroke(palette.ink_stroke())
         .corner_radius(CornerRadius::same(6))
         .shadow(palette.hard_shadow())
-        .inner_margin(Margin::symmetric(10, 7));
+        .inner_margin(Margin::symmetric(9, 6));
 
-    // Top-right non-blocking worker badge (or transient save/export completion toast).
+    // Top-Left: Reopen sidebar pill (visible ONLY when sidebar is collapsed).
+    if !app.inspector_open {
+        egui::Area::new(egui::Id::unique("hud_reopen_sidebar"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::LEFT_TOP)
+            .fixed_pos(Pos2::new(viewport_rect.left() + margin, viewport_rect.top() + margin))
+            .show(ctx, |ui| {
+                hud_frame.show(ui, |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(format!(">> {}", app.active_stage.tab_label()))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette.ink),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .on_hover_text("Expand workspace panel (keys 1-4)")
+                        .clicked()
+                    {
+                        app.inspector_open = true;
+                    }
+                });
+            });
+    }
+
+    // Top-Center contextual pills:
+    //  a) Scientific Data Layer selector when `VisualMode::Scientific` is active
+    //  b) Active Sculpt Brush banner when any paint brush is active (prevents getting stuck!)
+    let mut top_center_y = viewport_rect.top() + margin;
+
+    if app.visual_mode == VisualMode::Scientific {
+        let data_resp = egui::Area::new(egui::Id::unique("hud_data_layer_bar"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(viewport_rect.center().x, top_center_y))
+            .show(ctx, |ui| {
+                hud_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(
+                            egui::RichText::new("DATA")
+                                .size(9.5)
+                                .strong()
+                                .color(palette.secondary_text),
+                        );
+                        for overlay in ScientificOverlay::ALL {
+                            let active = app.scientific_overlay == overlay;
+                            if toggle_chip(ui, palette, overlay.short_label(), active)
+                                .on_hover_text(overlay.label())
+                                .clicked()
+                            {
+                                app.scientific_overlay = overlay;
+                            }
+                        }
+                    });
+                });
+            });
+        top_center_y = data_resp.response.rect.bottom() + 8.0;
+    }
+
+    if app.brush_tool.is_paint_mode() {
+        let brush_frame = egui::Frame::NONE
+            .fill(palette.ochre)
+            .stroke(palette.ink_stroke())
+            .corner_radius(CornerRadius::same(6))
+            .shadow(palette.hard_shadow())
+            .inner_margin(Margin::symmetric(10, 5));
+
+        egui::Area::new(egui::Id::unique("hud_active_brush_banner"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(viewport_rect.center().x, top_center_y))
+            .show(ctx, |ui| {
+                brush_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "SCULPT: {} ({:.1} deg)",
+                                app.brush_tool.label(),
+                                app.brush_radius_deg
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(ThemePalette::ochre_ink()),
+                        );
+                        ui.label(
+                            egui::RichText::new("Left-drag: Paint · Right-drag: Orbit")
+                                .size(10.5)
+                                .color(ThemePalette::ochre_ink()),
+                        );
+                        let exit_btn = egui::Button::new(
+                            egui::RichText::new("Done (Esc)")
+                                .size(11.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ThemePalette::ochre_ink())
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(0.0, 20.0));
+                        if ui.add(exit_btn).clicked() {
+                            app.brush_tool = PaintBrushTool::Navigate;
+                        }
+                    });
+                });
+            });
+    }
+
+    // Top-Right: Non-blocking worker badge (or transient save/export completion toast).
     if app.worker_busy {
         egui::Area::new(egui::Id::unique("hud_worker_status"))
             .order(egui::Order::Middle)
@@ -537,7 +785,7 @@ pub fn show_viewport_hud(
     }
 
     // ------------------------------------------------------------------------
-    // 1. Bottom-Left: Cursor Telemetry Pill
+    // Bottom-Left: Cursor Telemetry Pill (`COORD`, `ELEV`, `BIOME`)
     // ------------------------------------------------------------------------
     let bottom_left_anchor = Pos2::new(viewport_rect.left() + margin, viewport_rect.bottom() - margin);
     let left_resp = egui::Area::new(egui::Id::unique("hud_cursor_telemetry"))
@@ -549,7 +797,7 @@ pub fn show_viewport_hud(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
-                    let (coord_text, elev_text, biome_text, polity_text) =
+                    let (coord_text, elev_text, biome_text) =
                         if let Some(hit) = app.cursor_telemetry {
                             let rel_elev = hit.elevation_m - app.sea_level_offset_m;
                             let biome_str = if hit.is_lake && rel_elev <= 0.0 {
@@ -583,18 +831,16 @@ pub fn show_viewport_hud(
                                 format_lat_lon(hit.lat_deg, hit.lon_deg),
                                 format!("{:+.0} m  ({:.0} C)", rel_elev, hit.temperature_c),
                                 biome_str,
-                                "Uninhabited".to_string(),
                             )
                         } else {
                             (
                                 "--.--° -  ---.--° -".to_string(),
                                 "--- m".to_string(),
                                 if app.view_mode == ViewMode::Flat {
-                                    "Off Map".to_string()
+                                    "Hover map to inspect".to_string()
                                 } else {
-                                    "Off Globe".to_string()
+                                    "Hover globe to inspect".to_string()
                                 },
-                                "Uninhabited".to_string(),
                             )
                         };
 
@@ -602,17 +848,89 @@ pub fn show_viewport_hud(
                     hud_divider(ui, palette);
                     telemetry_field(ui, palette, "ELEV", &elev_text, true);
                     hud_divider(ui, palette);
-                    telemetry_field(ui, palette, "BIOME", &biome_text, true);
-                    if viewport_rect.width() >= 900.0 {
-                        hud_divider(ui, palette);
-                        telemetry_field(ui, palette, "POLITY", &polity_text, false);
-                    }
+                    telemetry_field(ui, palette, "SURFACE", &biome_text, true);
                 });
             });
         });
 
     // ------------------------------------------------------------------------
-    // 2. Bottom-Right: View Switcher, Zoom Controls & Quick Toggles
+    // Floating Britannica-Style Biome Legend (visible ONLY in `Data -> Biomes`)
+    // ------------------------------------------------------------------------
+    if app.visual_mode == VisualMode::Scientific
+        && app.scientific_overlay == ScientificOverlay::KoppenClimate
+    {
+        let legend_anchor = Pos2::new(
+            viewport_rect.left() + margin,
+            left_resp.response.rect.top() - 8.0,
+        );
+        egui::Area::new(egui::Id::unique("hud_biome_legend"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(legend_anchor)
+            .show(ctx, |ui| {
+                hud_frame.show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("VEGETATION ZONES")
+                            .size(9.5)
+                            .strong()
+                            .color(palette.secondary_text),
+                    );
+                    ui.add_space(4.0);
+                    const LEFT_COL: &[(&str, Color32)] = &[
+                        ("Ice Sheet", Color32::from_rgb(0xF4, 0xF7, 0xFA)),
+                        ("Tundra", Color32::from_rgb(0x9B, 0x86, 0xBC)),
+                        ("Boreal / Taiga", Color32::from_rgb(0x92, 0xA8, 0x53)),
+                        ("Montane", Color32::from_rgb(0x76, 0x7E, 0x36)),
+                        ("Atlantic Forest", Color32::from_rgb(0x47, 0xB3, 0x62)),
+                        ("Central Mixed", Color32::from_rgb(0x86, 0xC7, 0x8E)),
+                        ("Eastern Mixed", Color32::from_rgb(0xBA, 0xE0, 0xC4)),
+                        ("Subtropical", Color32::from_rgb(0x60, 0xBE, 0x7C)),
+                    ];
+                    const RIGHT_COL: &[(&str, Color32)] = &[
+                        ("Rainforest", Color32::from_rgb(0x1A, 0x7A, 0x43)),
+                        ("Monsoon", Color32::from_rgb(0x2D, 0x9E, 0x59)),
+                        ("Savanna", Color32::from_rgb(0xE5, 0xB5, 0x58)),
+                        ("Mediterranean", Color32::from_rgb(0xF3, 0x93, 0x25)),
+                        ("Grass Steppe", Color32::from_rgb(0xF3, 0xF5, 0xD8)),
+                        ("Semidesert", Color32::from_rgb(0xFB, 0xE0, 0x7B)),
+                        ("Cold Desert", Color32::from_rgb(0xF7, 0xD7, 0xB9)),
+                        ("Hot Desert", Color32::from_rgb(0xE8, 0x9B, 0x5B)),
+                    ];
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for col in [LEFT_COL, RIGHT_COL] {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.5;
+                                for &(name, swatch) in col {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (r, _) = ui.allocate_exact_size(
+                                            Vec2::new(13.0, 9.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(r, CornerRadius::same(2), swatch);
+                                        ui.painter().rect_stroke(
+                                            r,
+                                            CornerRadius::same(2),
+                                            Stroke::new(1.0, palette.ink),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(name)
+                                                .size(10.5)
+                                                .color(palette.ink),
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+    }
+
+    // ------------------------------------------------------------------------
+    // Bottom-Right: View Switcher (`Auto | Globe | Flat`) & Zoom Controls
     // ------------------------------------------------------------------------
     let bottom_right_anchor =
         Pos2::new(viewport_rect.right() - margin, viewport_rect.bottom() - margin);
@@ -625,17 +943,16 @@ pub fn show_viewport_hud(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
 
-                    // View mode segmented control (Auto | Globe | Flat).
                     for mode in [ViewMode::Auto, ViewMode::Globe, ViewMode::Flat] {
                         let active = app.view_mode == mode;
                         let resp = toggle_chip(ui, palette, mode.label(), active);
                         let tip = match mode {
                             ViewMode::Auto => {
-                                "Auto: 3D Globe (zoom <= 3.0) morphs smoothly into Flat Web Mercator (zoom >= 5.0)"
+                                "Auto: 3D Globe zooms smoothly into Flat Web Mercator"
                             }
-                            ViewMode::Globe => "Lock 3D Globe projection (morph_t = 0.0)",
+                            ViewMode::Globe => "Lock 3D Globe view",
                             ViewMode::Flat => {
-                                "Lock Flat 2D map (choose Mercator, Equirectangular, Robinson, or Mollweide)"
+                                "Lock Flat 2D map (Mercator, Equirectangular, Robinson, Mollweide)"
                             }
                         };
                         if resp.on_hover_text(tip).clicked() {
@@ -645,7 +962,6 @@ pub fn show_viewport_hud(
 
                     hud_divider(ui, palette);
 
-                    // Zoom minus / readout / plus / reset.
                     if small_icon_btn(ui, palette, "-").on_hover_text("Zoom Out").clicked() {
                         app.camera.zoom_by(-0.55);
                     }
@@ -660,36 +976,16 @@ pub fn show_viewport_hud(
                         app.camera.zoom_by(0.55);
                     }
                     if small_icon_btn(ui, palette, "R")
-                        .on_hover_text("Reset Camera Framing")
+                        .on_hover_text("Reset Camera Framing (or double-click viewport)")
                         .clicked()
                     {
                         app.camera.reset_for_mode(app.view_mode);
-                    }
-
-                    hud_divider(ui, palette);
-
-                    // Quick toggles: Borders & Labels (per Section 8).
-                    if toggle_chip(ui, palette, "Borders", app.show_borders)
-                        .on_hover_text("Toggle border overlay (vectors added in Phase 6)")
-                        .clicked()
-                    {
-                        app.show_borders = !app.show_borders;
-                    }
-                    if toggle_chip(ui, palette, "Labels", app.show_labels)
-                        .on_hover_text("Toggle map labels (vector labels added in Phase 5)")
-                        .clicked()
-                    {
-                        app.show_labels = !app.show_labels;
                     }
                 });
             });
         });
 
-    // ------------------------------------------------------------------------
-    // 2b. Stacked Projection Pill directly above Bottom-Right HUD:
-    //     - In Flat mode: live Flat Projection selector (Mercator/Equirect/Robinson/Mollweide).
-    //     - In Auto mode while morphing / morphed: live morph_t status readout.
-    // ------------------------------------------------------------------------
+    // Stacked Projection Pill directly above Bottom-Right HUD (Flat projections or Auto morph status).
     let right_top_y = right_resp.response.rect.top() - 8.0;
     let morph_t = app.camera.morph_t(app.view_mode);
     let mut upper_right_rect: Option<Rect> = None;
@@ -746,19 +1042,18 @@ pub fn show_viewport_hud(
     }
 
     // ------------------------------------------------------------------------
-    // 3. Bottom-Center: Compact Tectonics Playback Bar (Tectonics stage ONLY)
-    // Auto-stacks cleanly above the bottom HUD row whenever width < 1080px OR
-    // left/right HUD pills leave insufficient horizontal clearance (guaranteed zero overlap).
+    // Bottom-Center: Compact Tectonics Playback Bar
+    // Visible in `Planet` tab OR whenever tectonics is actively playing.
+    // Auto-stacks cleanly above bottom HUD pills if horizontal clearance is tight.
     // ------------------------------------------------------------------------
-    if app.active_stage == ActiveStage::Tectonics {
+    if app.active_stage == ActiveStage::Planet || app.tectonics_playing {
         let bottom_row_height = left_resp
             .response
             .rect
             .height()
             .max(right_resp.response.rect.height())
             .max(38.0);
-        let free_gap =
-            right_resp.response.rect.left() - left_resp.response.rect.right() - 24.0;
+        let free_gap = right_resp.response.rect.left() - left_resp.response.rect.right() - 24.0;
         let must_stack = stack_tectonics_bar || free_gap < 340.0;
 
         let mut center_y = if must_stack {
@@ -767,8 +1062,6 @@ pub fn show_viewport_hud(
             viewport_rect.bottom() - margin
         };
 
-        // If stacked AND an upper-right projection/morph pill would collide horizontally,
-        // lift cleanly above the upper-right pill so pills can never touch even on narrow viewports.
         if must_stack
             && let Some(ur) = upper_right_rect
             && (viewport_rect.center().x + 175.0) > (ur.left() - 10.0)
@@ -790,19 +1083,20 @@ pub fn show_viewport_hud(
                         ui.add_enabled_ui(!frozen, |ui| {
                             let play_label = if app.tectonics_playing { "Pause" } else { "Play" };
                             if ochre_action_button(ui, palette, play_label)
-                                .on_hover_text("Play / Pause force-driven plate drift on background thread")
+                                .on_hover_text("Play / Pause plate drift (Space)")
                                 .clicked()
                             {
                                 app.tectonics_playing = !app.tectonics_playing;
                             }
 
-                            let step_label = if (app.dt_myr_setting - app.dt_myr_setting.round()).abs() < 0.05 {
-                                format!("+{:.0} Myr", app.dt_myr_setting)
-                            } else {
-                                format!("+{:.1} Myr", app.dt_myr_setting)
-                            };
+                            let step_label =
+                                if (app.dt_myr_setting - app.dt_myr_setting.round()).abs() < 0.05 {
+                                    format!("+{:.0} Myr", app.dt_myr_setting)
+                                } else {
+                                    format!("+{:.1} Myr", app.dt_myr_setting)
+                                };
                             if ochre_action_button(ui, palette, &step_label)
-                                .on_hover_text("Advance force-driven plate tectonics by one time step")
+                                .on_hover_text("Advance plate tectonics by one step")
                                 .clicked()
                             {
                                 app.step_tectonics_once(app.dt_myr_setting);
@@ -819,7 +1113,6 @@ pub fn show_viewport_hud(
                                 .color(palette.ink),
                         );
 
-                        // Live Wilson-cycle status badge: NNR Active / Suturing / Rifting / Frozen.
                         let status = app.world.tectonics.status;
                         let (badge_fill, badge_stroke, badge_text) = match status {
                             WilsonStatus::NnrActive => (palette.input, palette.blue, palette.blue),
@@ -877,7 +1170,7 @@ fn telemetry_field(
 }
 
 fn hud_divider(ui: &mut egui::Ui, palette: ThemePalette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 20.0), Sense::hover());
     ui.painter().line_segment(
         [
             Pos2::new(rect.center().x, rect.top() + 2.0),
@@ -902,183 +1195,13 @@ fn small_icon_btn(ui: &mut egui::Ui, palette: ThemePalette, text: &str) -> egui:
     ui.add(btn)
 }
 
-fn rail_icon_button(
-    ui: &mut egui::Ui,
-    palette: ThemePalette,
-    active: bool,
-    selected_collapsed: bool,
-    tooltip: &str,
-    draw_icon: impl FnOnce(&egui::Painter, Rect, Color32),
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-    let rounding = CornerRadius::same(6);
-
-    let fill = if active {
-        palette.blue
-    } else if response.hovered() {
-        if palette.is_dark {
-            Color32::from_rgb(0x23, 0x2B, 0x3B)
-        } else {
-            Color32::from_rgb(0xE8, 0xE3, 0xD6)
-        }
-    } else {
-        palette.card
-    };
-
-    let stroke = if active || selected_collapsed {
-        palette.ink_stroke()
-    } else {
-        Stroke::new(1.5, palette.ink)
-    };
-
-    let icon_color = if active { Color32::WHITE } else { palette.ink };
-
-    ui.painter().rect_filled(rect, rounding, fill);
-    ui.painter()
-        .rect_stroke(rect, rounding, stroke, egui::StrokeKind::Inside);
-
-    if selected_collapsed {
-        // Subtle blue indicator bar along the left edge when active stage is collapsed.
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.left() + 2.5, rect.top() + 7.0),
-            Vec2::new(3.0, rect.height() - 14.0),
-        );
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(1), palette.blue);
-    }
-
-    draw_icon(ui.painter(), rect.shrink(8.0), icon_color);
-    response.on_hover_text(tooltip)
-}
-
-// ----------------------------------------------------------------------------
-// Monochrome Vector Icons (Strictly NO Emojis — Section 8)
-// ----------------------------------------------------------------------------
-
 fn draw_brand_emblem(painter: &egui::Painter, rect: Rect, palette: ThemePalette) {
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.44;
-    let stroke = Stroke::new(1.6, palette.ink);
+    let stroke = Stroke::new(1.5, palette.ink);
 
     painter.circle_filled(c, r, palette.ochre);
     painter.circle_stroke(c, r, stroke);
-    // Equator + meridian crosshair.
     painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
     painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], stroke);
-}
-
-fn draw_stage_icon(painter: &egui::Painter, rect: Rect, stage: ActiveStage, color: Color32) {
-    let s = Stroke::new(1.6, color);
-    let c = rect.center();
-    match stage {
-        ActiveStage::Tectonics => {
-            // Interlocking fractured plate polygon.
-            painter.rect_stroke(rect, CornerRadius::same(2), s, egui::StrokeKind::Middle);
-            painter.line_segment(
-                [
-                    Pos2::new(rect.left() + 2.0, rect.bottom() - 3.0),
-                    Pos2::new(c.x - 1.0, c.y),
-                ],
-                s,
-            );
-            painter.line_segment([Pos2::new(c.x - 1.0, c.y), Pos2::new(c.x + 2.0, c.y + 2.0)], s);
-            painter.line_segment(
-                [
-                    Pos2::new(c.x + 2.0, c.y + 2.0),
-                    Pos2::new(rect.right() - 2.0, rect.top() + 3.0),
-                ],
-                s,
-            );
-        }
-        ActiveStage::TerrainClimate => {
-            // Cartographic mountain peaks + contour baseline.
-            let p1 = Pos2::new(rect.left() + 1.0, rect.bottom() - 2.0);
-            let p2 = Pos2::new(rect.left() + rect.width() * 0.36, rect.top() + 4.0);
-            let p3 = Pos2::new(rect.left() + rect.width() * 0.60, rect.bottom() - 6.0);
-            let p4 = Pos2::new(rect.left() + rect.width() * 0.78, rect.top() + 7.0);
-            let p5 = Pos2::new(rect.right() - 1.0, rect.bottom() - 2.0);
-            painter.line_segment([p1, p2], s);
-            painter.line_segment([p2, p3], s);
-            painter.line_segment([p3, p4], s);
-            painter.line_segment([p4, p5], s);
-            painter.line_segment([p1, p5], s);
-        }
-        ActiveStage::WorldEra => {
-            // Globe meridian / crown compass icon.
-            let r = rect.width().min(rect.height()) * 0.48;
-            painter.circle_stroke(c, r, s);
-            painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], s);
-            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], s);
-            painter.circle_stroke(c, r * 0.48, Stroke::new(1.1, color));
-        }
-        ActiveStage::StyleExport => {
-            // Layered map sheets icon.
-            let top = [
-                Pos2::new(c.x, rect.top() + 1.0),
-                Pos2::new(rect.right() - 1.0, c.y - 2.0),
-                Pos2::new(c.x, c.y + 2.0),
-                Pos2::new(rect.left() + 1.0, c.y - 2.0),
-            ];
-            for i in 0..4 {
-                painter.line_segment([top[i], top[(i + 1) % 4]], s);
-            }
-            painter.line_segment(
-                [
-                    Pos2::new(rect.left() + 2.0, c.y + 3.0),
-                    Pos2::new(c.x, rect.bottom() - 1.0),
-                ],
-                s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(c.x, rect.bottom() - 1.0),
-                    Pos2::new(rect.right() - 2.0, c.y + 3.0),
-                ],
-                s,
-            );
-        }
-    }
-}
-
-fn draw_guides_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let s = Stroke::new(1.4, color);
-    painter.rect_stroke(rect, CornerRadius::same(1), s, egui::StrokeKind::Middle);
-    let x1 = rect.left() + rect.width() / 3.0;
-    let x2 = rect.left() + rect.width() * 2.0 / 3.0;
-    let y1 = rect.top() + rect.height() / 3.0;
-    let y2 = rect.top() + rect.height() * 2.0 / 3.0;
-    painter.line_segment([Pos2::new(x1, rect.top()), Pos2::new(x1, rect.bottom())], s);
-    painter.line_segment([Pos2::new(x2, rect.top()), Pos2::new(x2, rect.bottom())], s);
-    painter.line_segment([Pos2::new(rect.left(), y1), Pos2::new(rect.right(), y1)], s);
-    painter.line_segment([Pos2::new(rect.left(), y2), Pos2::new(rect.right(), y2)], s);
-}
-
-fn draw_theme_icon(painter: &egui::Painter, rect: Rect, mode: ThemeMode, color: Color32) {
-    let s = Stroke::new(1.5, color);
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.44;
-    match mode {
-        ThemeMode::Paper => {
-            // Half-filled blueprint moon/circle symbol.
-            painter.circle_stroke(c, r, s);
-            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], s);
-            painter.line_segment(
-                [Pos2::new(c.x, c.y - r * 0.4), Pos2::new(c.x + r * 0.75, c.y - r * 0.4)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x, c.y + r * 0.2), Pos2::new(c.x + r * 0.85, c.y + r * 0.2)],
-                s,
-            );
-        }
-        ThemeMode::BlueprintDark => {
-            // Sunburst ring symbol for returning to Paper mode.
-            painter.circle_stroke(c, r * 0.55, s);
-            for k in 0..8 {
-                let angle = (k as f32) * std::f32::consts::FRAC_PI_4;
-                let dir = Vec2::new(angle.cos(), angle.sin());
-                painter.line_segment([c + dir * (r * 0.8), c + dir * (r * 1.15)], s);
-            }
-        }
-    }
 }

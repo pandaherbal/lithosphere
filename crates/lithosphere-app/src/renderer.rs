@@ -4,6 +4,7 @@
 //! Note: We always import `eframe::wgpu` directly (never a standalone `wgpu` crate)
 //! so our GPU types always match the exact version re-exported by `eframe`.
 
+use crate::wind::WindTrailVertex;
 use bytemuck::{Pod, Zeroable};
 use eframe::egui;
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
@@ -200,8 +201,9 @@ impl GpuWorldMeshes {
 }
 
 pub type GpuMeshPayload = Arc<GpuWorldMeshes>;
+pub type GpuWindPayload = Arc<(Vec<WindTrailVertex>, Vec<u32>)>;
 
-/// Frame-level shader uniforms shared by `planet.wgsl` and `lines.wgsl` (224 bytes, 16-byte aligned).
+/// Frame-level shader uniforms shared by `planet.wgsl` and `lines.wgsl` (240 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct PlanetUniforms {
@@ -220,6 +222,8 @@ pub struct PlanetUniforms {
     pub visual_params: [f32; 4],
     /// `[brush_radius_rad, scientific_overlay_id, viewport_w_px, viewport_h_px]`.
     pub brush_viewport: [f32; 4],
+    /// `[seed_ox, seed_oy, seed_oz, mesh_level]` for deterministic per-world glacial micro-detail.
+    pub seed_params: [f32; 4],
 }
 
 impl Default for PlanetUniforms {
@@ -234,8 +238,9 @@ impl Default for PlanetUniforms {
             morph_north_merc_y: [0.0, 1.0, 0.0, 0.0],
             flat_camera: [0.0, 0.0, std::f32::consts::PI, std::f32::consts::FRAC_PI_2],
             proj_params: [0.0, 0.0, 0.0, 0.0],
-            visual_params: [1.0, 0.0, 0.0, 0.0],
+            visual_params: [2.0, 0.0, 0.0, 0.0],
             brush_viewport: [0.0, 0.0, 1280.0, 720.0],
+            seed_params: [1.7, 3.1, 5.3, 7.0],
         }
     }
 }
@@ -244,6 +249,7 @@ impl Default for PlanetUniforms {
 pub struct PlanetGpuResources {
     planet_pipeline: wgpu::RenderPipeline,
     river_pipeline: wgpu::RenderPipeline,
+    wind_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
     index_buffer: wgpu::Buffer,
@@ -254,6 +260,11 @@ pub struct PlanetGpuResources {
     river_index_buffer: wgpu::Buffer,
     river_index_capacity: usize,
     river_index_count: u32,
+    wind_vertex_buffer: wgpu::Buffer,
+    wind_vertex_capacity: usize,
+    wind_index_buffer: wgpu::Buffer,
+    wind_index_capacity: usize,
+    wind_index_count: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -272,6 +283,10 @@ impl PlanetGpuResources {
         let lines_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lithosphere_lines_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lines.wgsl").into()),
+        });
+        let wind_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lithosphere_wind_lines_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/wind_lines.wgsl").into()),
         });
 
         let meshes = GpuWorldMeshes::build(world);
@@ -331,6 +346,19 @@ impl PlanetGpuResources {
                 meshes.river_indices.len(),
             )
         };
+
+        let dummy_wind_v = [WindTrailVertex::zeroed(); 4];
+        let dummy_wind_i = [0u32; 6];
+        let wind_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wind_vertex_buffer"),
+            contents: bytemuck::cast_slice(&dummy_wind_v),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let wind_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wind_index_buffer"),
+            contents: bytemuck::cast_slice(&dummy_wind_i),
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        });
 
         let initial_uniforms = PlanetUniforms::default();
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -458,9 +486,55 @@ impl PlanetGpuResources {
             cache: None,
         });
 
+        // 3. Animated Wind Streamline Pipeline (`wind_lines.wgsl`, alpha-blended glowing ribbons).
+        let wind_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wind_lines_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &wind_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(WindTrailVertex::LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &wind_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let resources = Self {
             planet_pipeline,
             river_pipeline,
+            wind_pipeline,
             vertex_buffer,
             vertex_capacity,
             index_buffer,
@@ -471,6 +545,11 @@ impl PlanetGpuResources {
             river_index_buffer,
             river_index_capacity,
             river_index_count: meshes.river_indices.len() as u32,
+            wind_vertex_buffer,
+            wind_vertex_capacity: dummy_wind_v.len(),
+            wind_index_buffer,
+            wind_index_capacity: dummy_wind_i.len(),
+            wind_index_count: 0,
             uniform_buffer,
             bind_group,
         };
@@ -552,13 +631,50 @@ impl PlanetGpuResources {
             self.river_index_count = 0;
         }
     }
+
+    fn upload_wind(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        verts: &[WindTrailVertex],
+        inds: &[u32],
+    ) {
+        if verts.is_empty() || inds.is_empty() {
+            self.wind_index_count = 0;
+            return;
+        }
+        if verts.len() <= self.wind_vertex_capacity {
+            queue.write_buffer(&self.wind_vertex_buffer, 0, bytemuck::cast_slice(verts));
+        } else {
+            self.wind_vertex_buffer =
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("wind_vertex_buffer"),
+                    contents: bytemuck::cast_slice(verts),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+            self.wind_vertex_capacity = verts.len();
+        }
+        if inds.len() <= self.wind_index_capacity {
+            queue.write_buffer(&self.wind_index_buffer, 0, bytemuck::cast_slice(inds));
+        } else {
+            self.wind_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("wind_index_buffer"),
+                contents: bytemuck::cast_slice(inds),
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            });
+            self.wind_index_capacity = inds.len();
+        }
+        self.wind_index_count = inds.len() as u32;
+    }
 }
 
-/// Per-frame `egui_wgpu` paint callback rendering the planet surface followed by vector rivers.
+/// Per-frame `egui_wgpu` paint callback rendering the planet surface, rivers & animated wind trails.
 pub struct PlanetPaintCallback {
     pub uniforms: PlanetUniforms,
     pub mesh_update: Option<GpuMeshPayload>,
+    pub wind_update: Option<GpuWindPayload>,
     pub show_rivers: bool,
+    pub show_winds: bool,
 }
 
 impl PlanetPaintCallback {
@@ -579,6 +695,9 @@ impl CallbackTrait for PlanetPaintCallback {
         if let Some(res) = callback_resources.get_mut::<PlanetGpuResources>() {
             if let Some(meshes) = &self.mesh_update {
                 res.upload_meshes(device, queue, meshes);
+            }
+            if let Some(wind_payload) = &self.wind_update {
+                res.upload_wind(device, queue, &wind_payload.0, &wind_payload.1);
             }
             queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
         }
@@ -607,6 +726,16 @@ impl CallbackTrait for PlanetPaintCallback {
                 render_pass
                     .set_index_buffer(res.river_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 render_pass.draw_indexed(0..res.river_index_count, 0, 0..1);
+            }
+
+            // 3. Draw animated `earth.nullschool.net`-style wind streamlines when active.
+            if self.show_winds && res.wind_index_count > 0 {
+                render_pass.set_pipeline(&res.wind_pipeline);
+                render_pass.set_bind_group(0, &res.bind_group, &[]);
+                render_pass.set_vertex_buffer(0, res.wind_vertex_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(res.wind_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                render_pass.draw_indexed(0..res.wind_index_count, 0, 0..1);
             }
         }
     }
