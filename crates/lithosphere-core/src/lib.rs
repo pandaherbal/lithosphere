@@ -16,12 +16,14 @@ pub mod world;
 pub use climate::{ClimateConfig, ClimateDiagnostics, KoppenBiome, classify_koppen, simulate_climate};
 pub use export::{
     ExportError, ExportVisualStyle, ProjectionExportConfig, SphereTriSampler, XyzTileExportConfig,
-    count_xyz_tiles, export_heightmap_16bit_png, export_projection_png, export_xyz_tiles,
+    count_xyz_tiles, export_heightmap_16bit_png, export_heightmap_16bit_png_with_meridian,
+    export_projection_png, export_xyz_tiles,
 };
 pub use geography::{LabelCategory, MapLabel, extract_physical_labels};
 pub use hydrology::{
     HydrologyConfig, HydrologyData, RiverPoint, RiverPolyline, priority_flood_fill,
-    river_segment_crosses_antimeridian, run_hydrology_pass_1, run_hydrology_pass_2,
+    river_segment_crosses_antimeridian, river_segment_crosses_seam, run_hydrology_pass_1,
+    run_hydrology_pass_2,
 };
 pub use overrides::{OverrideLayer, PaintBrushTool};
 pub use project::{
@@ -30,8 +32,8 @@ pub use project::{
 };
 pub use projection::{
     FlatProjection, MAX_MERCATOR_LAT_RAD, ROBINSON_PDFE, ROBINSON_PLEN, ROBINSON_Y_SCALE,
-    SeamSplitMesh, SeamSplitVertex, robinson_table_eval, solve_mollweide_theta,
-    unproject_to_sphere,
+    SeamSplitMesh, SeamSplitVertex, find_optimal_central_meridian, robinson_table_eval,
+    solve_mollweide_theta, unproject_to_sphere, wrap_longitude,
 };
 pub use sphere::{
     Icosphere, NO_NEIGHBOR, format_lat_lon, lat_lon_to_vec3, vec3_to_lat_lon, vec3_to_lat_lon_deg,

@@ -1017,7 +1017,82 @@ pub fn show_viewport_hud(
                     });
                 });
             });
-        upper_right_rect = Some(proj_resp.response.rect);
+        let frame_top_y = proj_resp.response.rect.top() - 8.0;
+        let frame_resp = egui::Area::new(egui::Id::unique("hud_flat_frame_bar"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(Pos2::new(viewport_rect.right() - margin, frame_top_y))
+            .show(ctx, |ui| {
+                hud_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            egui::RichText::new("FRAME")
+                                .size(9.5)
+                                .strong()
+                                .color(palette.secondary_text),
+                        );
+
+                        if ochre_action_button(ui, palette, "Adjust Frame")
+                            .on_hover_text(
+                                "Automatically shift the map seam into the widest ocean gap to keep landmasses intact in the center",
+                            )
+                            .clicked()
+                        {
+                            app.auto_adjust_flat_frame();
+                        }
+
+                        hud_divider(ui, palette);
+
+                        let step_deg = if ui.input(|i| i.modifiers.shift) {
+                            5.0
+                        } else {
+                            15.0
+                        };
+                        if small_icon_btn(ui, palette, "<")
+                            .on_hover_text("Shift central meridian West (-15°, Shift: -5°)")
+                            .clicked()
+                        {
+                            app.nudge_flat_central_meridian_deg(-step_deg);
+                        }
+
+                        let mut meridian_deg = app.flat_central_meridian_rad.to_degrees();
+                        let drag_resp = ui
+                            .add(
+                                egui::DragValue::new(&mut meridian_deg)
+                                    .range(-180.0..=180.0)
+                                    .speed(0.5)
+                                    .custom_formatter(|v, _| {
+                                        LithosphereApp::format_central_meridian(
+                                            (v as f32).to_radians(),
+                                        )
+                                    }),
+                            )
+                            .on_hover_text(
+                                "Drag or click to manually set the central meridian (-180°..+180°)",
+                            );
+                        if drag_resp.changed() {
+                            app.set_flat_central_meridian(meridian_deg.to_radians(), false);
+                        }
+
+                        if small_icon_btn(ui, palette, ">")
+                            .on_hover_text("Shift central meridian East (+15°, Shift: +5°)")
+                            .clicked()
+                        {
+                            app.nudge_flat_central_meridian_deg(step_deg);
+                        }
+
+                        let is_shifted = app.flat_central_meridian_rad.abs() > 1e-4;
+                        if toggle_chip(ui, palette, "0°", !is_shifted)
+                            .on_hover_text("Reset central meridian to 0° Prime Meridian")
+                            .clicked()
+                        {
+                            app.reset_flat_central_meridian();
+                        }
+                    });
+                });
+            });
+        upper_right_rect = Some(proj_resp.response.rect.union(frame_resp.response.rect));
     } else if app.view_mode == ViewMode::Auto && morph_t > 0.001 {
         let status = if morph_t >= 0.999 {
             "Web Mercator (EPSG:3857)".to_string()

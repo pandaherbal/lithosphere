@@ -49,6 +49,8 @@ struct PlanetUniforms {
     brush_viewport: vec4<f32>,
     // x = seed_ox, y = seed_oy, z = seed_oz, w = mesh_level
     seed_params: vec4<f32>,
+    // x = central_meridian_rad (flat-map framing offset), yzw = reserved
+    frame_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -162,7 +164,9 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     }
 
     let morph_t = u.flags.w;
-    let p_merc = project_mercator(in.lat_lon.x, in.lat_lon.y);
+    // Auto / 3D Globe mode: recover true world longitude so Auto morph wraps seamlessly around camera.
+    let true_lon = in.lat_lon.y + u.frame_params.x;
+    let p_merc = project_mercator(in.lat_lon.x, true_lon);
     out.flat_xy = p_merc;
 
     // Wrap longitude delta into [-PI, +PI] so zooming near the ±180° antimeridian in Auto mode
@@ -703,7 +707,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sci_overlay = u32(u.brush_viewport.y + 0.5);
 
     let lat_deg = in.lat_lon.x * (180.0 / PI);
-    let lon_deg = in.lat_lon.y * (180.0 / PI);
+    let map_lon_deg = in.lat_lon.y * (180.0 / PI);
+    let lon_deg = map_lon_deg + u.frame_params.x * (180.0 / PI);
     let abs_lat = abs(lat_deg);
     let rain_mm = in.climate_meta.x;
     let temp_c = in.climate_meta.y;
@@ -960,7 +965,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let major_grid = max(major_lat, major_lon);
 
         let equator = single_line_mask(lat_deg, 1.55);
-        let prime_meridian = single_line_mask(lon_deg, 1.45) * fade_poles;
+        let prime_meridian = grid_line_mask(lon_deg, 360.0, 1.45) * fade_poles;
 
         let graticule_ink = select(paper_ink, dark_ink, visual_mode == 2u || dark_mode > 0.5);
         color = mix(color, graticule_ink, minor_grid * 0.11);
@@ -1028,7 +1033,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let is_mercator = !locked_flat || proj_id == 0u;
         let max_lat_deg = select(90.0, MAX_MERCATOR_LAT * (180.0 / PI), is_mercator);
         // Only draw the vertical ±180° outer border in locked Flat mode (Auto wraps seamlessly!).
-        let edge_lon = select(0.0, single_line_mask(180.0 - abs(lon_deg), 2.4), locked_flat);
+        let edge_lon = select(0.0, single_line_mask(180.0 - abs(map_lon_deg), 2.4), locked_flat);
         let edge_lat = single_line_mask(max_lat_deg - abs(lat_deg), 2.4);
         let frame_mask = max(edge_lon, edge_lat);
         let frame_alpha = smoothstep(0.35, 0.95, morph_t) * mix(0.88, 0.82, dark_mode);

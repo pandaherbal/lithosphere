@@ -1570,6 +1570,14 @@ pub fn river_segment_crosses_antimeridian(a: RiverPoint, b: RiverPoint) -> bool 
     (a.lon_rad - b.lon_rad).abs() > PI * 0.9
 }
 
+/// Checks if a segment between two `RiverPoint`s crosses the flat-map seam at `central_meridian_rad ± PI`.
+#[inline]
+pub fn river_segment_crosses_seam(a: RiverPoint, b: RiverPoint, central_meridian_rad: f32) -> bool {
+    let la = crate::projection::wrap_longitude(a.lon_rad - central_meridian_rad);
+    let lb = crate::projection::wrap_longitude(b.lon_rad - central_meridian_rad);
+    (la - lb).abs() > PI * 0.9
+}
+
 /// Preserves an existing river network (e.g., from Level 6) when subdividing to Level 7,
 /// trimming any mouths/outlets that fell underwater after Loop-subdivision coastline shifts
 /// and gently extending any mouths that now sit slightly inland of the new Level-7 shoreline.

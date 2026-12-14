@@ -49,6 +49,7 @@ pub fn raycast_viewport(
     camera: &GlobeCamera,
     view_mode: ViewMode,
     flat_projection: FlatProjection,
+    central_meridian_rad: f32,
     viewport_rect: egui::Rect,
     pointer_pos: egui::Pos2,
     world: &World,
@@ -64,7 +65,15 @@ pub fn raycast_viewport(
     let v = (pointer_pos.y - viewport_rect.top()) / viewport_rect.height();
     let aspect = viewport_rect.width() / viewport_rect.height();
 
-    let (hit_pos, flat_xy) = pick_surface_uv(camera, view_mode, flat_projection, aspect, u, v)?;
+    let (hit_pos, flat_xy) = pick_surface_uv(
+        camera,
+        view_mode,
+        flat_projection,
+        central_meridian_rad,
+        aspect,
+        u,
+        v,
+    )?;
     let (lat_deg, lon_deg) = vec3_to_lat_lon_deg(hit_pos);
     let vertex_id = world.physical.nearest_vertex(hit_pos);
     let idx = vertex_id as usize;
@@ -98,6 +107,7 @@ pub fn pick_surface_uv(
     camera: &GlobeCamera,
     view_mode: ViewMode,
     flat_projection: FlatProjection,
+    central_meridian_rad: f32,
     aspect: f32,
     u: f32,
     v: f32,
@@ -112,7 +122,7 @@ pub fn pick_surface_uv(
             camera.flat_center.x + ndc_x * extents.x,
             camera.flat_center.y + ndc_y * extents.y,
         );
-        let (lat_rad, lon_rad) = flat_projection.inverse(xy)?;
+        let (lat_rad, lon_rad) = flat_projection.inverse_centered(xy, central_meridian_rad)?;
         return Some((lat_lon_to_vec3(lat_rad, lon_rad), xy));
     }
 
@@ -232,6 +242,7 @@ mod tests {
                 &cam,
                 ViewMode::Auto,
                 FlatProjection::WebMercator,
+                0.0,
                 16.0 / 9.0,
                 0.5,
                 0.5,
@@ -251,15 +262,23 @@ mod tests {
             cam.zoom = 1.0;
             cam.flat_center = Vec2::ZERO;
 
-            // Center of flat viewport is always (0°N, 0°E).
-            let (hit, _) = pick_surface_uv(&cam, ViewMode::Flat, proj, 16.0 / 9.0, 0.5, 0.5)
+            // Center of flat viewport is always (0°N, 0°E) when central_meridian = 0.
+            let (hit, _) = pick_surface_uv(&cam, ViewMode::Flat, proj, 0.0, 16.0 / 9.0, 0.5, 0.5)
                 .unwrap_or_else(|| panic!("Center of {proj:?} map must hit"));
             let (lat_deg, lon_deg) = vec3_to_lat_lon_deg(hit);
             assert!(lat_deg.abs() < 1e-3, "{proj:?} center lat={lat_deg}");
             assert!(lon_deg.abs() < 1e-3, "{proj:?} center lon={lon_deg}");
 
+            // Center of flat viewport shifts to central_meridian when set.
+            let cm = 142.0_f32.to_radians();
+            let (hit_cm, _) = pick_surface_uv(&cam, ViewMode::Flat, proj, cm, 16.0 / 9.0, 0.5, 0.5)
+                .unwrap_or_else(|| panic!("Shifted center of {proj:?} map must hit"));
+            let (lat_cm, lon_cm) = vec3_to_lat_lon_deg(hit_cm);
+            assert!(lat_cm.abs() < 1e-3, "{proj:?} shifted center lat={lat_cm}");
+            assert!((lon_cm - 142.0).abs() < 1e-2, "{proj:?} shifted center lon={lon_cm}");
+
             // Far outer corner outside map bounds must return None.
-            let corner = pick_surface_uv(&cam, ViewMode::Flat, proj, 16.0 / 9.0, 0.005, 0.005);
+            let corner = pick_surface_uv(&cam, ViewMode::Flat, proj, 0.0, 16.0 / 9.0, 0.005, 0.005);
             assert!(corner.is_none(), "{proj:?} far outer corner should be off-map");
         }
     }
@@ -272,6 +291,7 @@ mod tests {
             &cam,
             ViewMode::Globe,
             FlatProjection::WebMercator,
+            0.0,
             16.0 / 9.0,
             0.01,
             0.01,

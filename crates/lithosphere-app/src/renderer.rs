@@ -10,7 +10,7 @@ use eframe::egui;
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
 use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
-use lithosphere_core::{SeamSplitMesh, World, river_segment_crosses_antimeridian};
+use lithosphere_core::{SeamSplitMesh, World, river_segment_crosses_seam, wrap_longitude};
 use std::sync::Arc;
 
 /// Per-vertex data uploaded to the GPU for the antimeridian-split, pole-safe icosphere mesh.
@@ -48,9 +48,10 @@ impl PlanetVertex {
         ],
     };
 
-    /// Builds an antimeridian-split, pole-safe GPU vertex & index buffer from `World`.
-    pub fn build_mesh(world: &World) -> (Vec<Self>, Vec<u32>) {
-        let split = SeamSplitMesh::from_world(world);
+    /// Builds an antimeridian-split, pole-safe GPU vertex & index buffer from `World`
+    /// centered on `central_meridian_rad`.
+    pub fn build_mesh(world: &World, central_meridian_rad: f32) -> (Vec<Self>, Vec<u32>) {
+        let split = SeamSplitMesh::from_world_with_meridian(world, central_meridian_rad);
         let vertices = split
             .vertices
             .into_iter()
@@ -103,8 +104,8 @@ impl LineVertex {
     };
 
     /// Packs extracted vector river polylines into screen-space tapered-capsule quads,
-    /// cleanly omitting segments crossing the antimeridian so flat projections never stretch.
-    pub fn build_river_mesh(world: &World) -> (Vec<Self>, Vec<u32>) {
+    /// cleanly omitting segments crossing the flat-map seam so flat projections never stretch.
+    pub fn build_river_mesh(world: &World, central_meridian_rad: f32) -> (Vec<Self>, Vec<u32>) {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
 
@@ -124,7 +125,7 @@ impl LineVertex {
             for seg in river.points.windows(2) {
                 let a = seg[0];
                 let b = seg[1];
-                if river_segment_crosses_antimeridian(a, b) {
+                if river_segment_crosses_seam(a, b, central_meridian_rad) {
                     continue;
                 }
 
@@ -134,8 +135,8 @@ impl LineVertex {
                 let base = vertices.len() as u32;
                 let pa = a.pos.to_array();
                 let pb = b.pos.to_array();
-                let lla = [a.lat_rad, a.lon_rad];
-                let llb = [b.lat_rad, b.lon_rad];
+                let lla = [a.lat_rad, wrap_longitude(a.lon_rad - central_meridian_rad)];
+                let llb = [b.lat_rad, wrap_longitude(b.lon_rad - central_meridian_rad)];
                 let flow_meta = [a.flux, b.flux, order, branch_max];
 
                 vertices.push(Self {
@@ -188,9 +189,11 @@ pub struct GpuWorldMeshes {
 }
 
 impl GpuWorldMeshes {
-    pub fn build(world: &World) -> Self {
-        let (planet_vertices, planet_indices) = PlanetVertex::build_mesh(world);
-        let (river_vertices, river_indices) = LineVertex::build_river_mesh(world);
+    pub fn build(world: &World, central_meridian_rad: f32) -> Self {
+        let (planet_vertices, planet_indices) =
+            PlanetVertex::build_mesh(world, central_meridian_rad);
+        let (river_vertices, river_indices) =
+            LineVertex::build_river_mesh(world, central_meridian_rad);
         Self {
             planet_vertices,
             planet_indices,
@@ -224,6 +227,8 @@ pub struct PlanetUniforms {
     pub brush_viewport: [f32; 4],
     /// `[seed_ox, seed_oy, seed_oz, mesh_level]` for deterministic per-world glacial micro-detail.
     pub seed_params: [f32; 4],
+    /// `[central_meridian_rad, 0.0, 0.0, 0.0]` for flat-map longitude framing.
+    pub frame_params: [f32; 4],
 }
 
 impl Default for PlanetUniforms {
@@ -241,6 +246,7 @@ impl Default for PlanetUniforms {
             visual_params: [2.0, 0.0, 0.0, 0.0],
             brush_viewport: [0.0, 0.0, 1280.0, 720.0],
             seed_params: [1.7, 3.1, 5.3, 7.0],
+            frame_params: [0.0, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -289,7 +295,7 @@ impl PlanetGpuResources {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/wind_lines.wgsl").into()),
         });
 
-        let meshes = GpuWorldMeshes::build(world);
+        let meshes = GpuWorldMeshes::build(world, 0.0);
         let vertex_capacity = meshes.planet_vertices.len().max(1);
         let index_capacity = meshes.planet_indices.len().max(1);
 

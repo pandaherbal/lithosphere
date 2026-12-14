@@ -89,7 +89,7 @@ impl FlatProjection {
         }
     }
 
-    /// Projects spherical `(lat_rad, lon_rad)` to 2D map coordinates `(x, y)`.
+    /// Projects spherical `(lat_rad, lon_rad)` to 2D map coordinates `(x, y)` centered on `0°`.
     pub fn forward(self, lat_rad: f32, lon_rad: f32) -> Vec2 {
         let lon = lon_rad.clamp(-PI, PI);
         match self {
@@ -112,6 +112,19 @@ impl FlatProjection {
                 Vec2::new(x, y)
             }
         }
+    }
+
+    /// Projects spherical `(lat_rad, lon_rad)` to 2D map coordinates `(x, y)` centered on `central_meridian_rad`.
+    #[inline]
+    pub fn forward_centered(self, lat_rad: f32, lon_rad: f32, central_meridian_rad: f32) -> Vec2 {
+        self.forward(lat_rad, wrap_longitude(lon_rad - central_meridian_rad))
+    }
+
+    /// Inverts 2D map coordinates `(x, y)` back to spherical `(lat_rad, lon_rad)` for a map centered on `central_meridian_rad`.
+    #[inline]
+    pub fn inverse_centered(self, xy: Vec2, central_meridian_rad: f32) -> Option<(f32, f32)> {
+        let (lat, lon_map) = self.inverse(xy)?;
+        Some((lat, wrap_longitude(lon_map + central_meridian_rad)))
     }
 
     /// Inverts 2D map coordinates `(x, y)` back to spherical `(lat_rad, lon_rad)`.
@@ -169,6 +182,122 @@ impl FlatProjection {
                 Some((sin_lat.asin(), lon))
             }
         }
+    }
+}
+
+/// Wraps any longitude angle in radians cleanly into `(-PI, PI]`.
+#[inline]
+pub fn wrap_longitude(lon_rad: f32) -> f32 {
+    let mut a = (lon_rad + PI).rem_euclid(2.0 * PI) - PI;
+    if a <= -PI {
+        a += 2.0 * PI;
+    }
+    a
+}
+
+/// Rotates a unit-sphere vector around the Y axis by `-meridian_rad` so that
+/// `lon = meridian_rad` maps to `lon' = 0` (`+Z`) and `meridian_rad ± PI` maps to `x' = 0, z' < 0`.
+#[inline]
+fn rotate_lon_to_map_frame(p: Vec3, cos_cm: f32, sin_cm: f32) -> Vec3 {
+    Vec3::new(
+        p.x * cos_cm - p.z * sin_cm,
+        p.y,
+        p.z * cos_cm + p.x * sin_cm,
+    )
+}
+
+/// Inverse of `rotate_lon_to_map_frame`: rotates a map-frame vector back to true 3D sphere coordinates.
+#[inline]
+fn rotate_lon_to_world_frame(p: Vec3, cos_cm: f32, sin_cm: f32) -> Vec3 {
+    Vec3::new(
+        p.x * cos_cm + p.z * sin_cm,
+        p.y,
+        p.z * cos_cm - p.x * sin_cm,
+    )
+}
+
+/// Finds the optimal flat-map central meridian (in radians, `(-PI, PI]`) that minimizes land
+/// sliced across the left/right map seam while maximizing ocean breathing room on both edges.
+///
+/// Polar latitudes beyond `±72°` are excluded so circumpolar ice/landmasses cannot bias the cut.
+pub fn find_optimal_central_meridian(planet: &PhysicalPlanet, sea_level_offset_m: f32) -> f32 {
+    const NUM_BINS: usize = 360;
+    const POLAR_CUTOFF_RAD: f32 = 72.0_f32 * PI / 180.0;
+
+    let mut land_bins = [0.0_f32; NUM_BINS];
+    let mut total_land = 0.0_f32;
+
+    for (i, &pos) in planet.positions.iter().enumerate() {
+        let elev = planet.elevation.get(i).copied().unwrap_or(0.0);
+        if elev <= sea_level_offset_m {
+            continue;
+        }
+        let (lat, lon) = vec3_to_lat_lon(pos);
+        if lat.abs() > POLAR_CUTOFF_RAD {
+            continue;
+        }
+        // Weight by cos(lat) so equatorial/mid-latitude continental cores count proportionally
+        // to their meridian cross-section rather than over-counting high-latitude slivers.
+        let weight = lat.cos().max(0.05);
+        // Bin `b` corresponds to integer degree `-180 + b` (centered on `[-180, +179]`).
+        let deg = lon.to_degrees() + 180.0;
+        let b = (deg.round() as isize).rem_euclid(NUM_BINS as isize) as usize;
+        land_bins[b] += weight;
+        total_land += weight;
+    }
+
+    if total_land <= 1e-4 {
+        return 0.0;
+    }
+
+    // Precompute strictly decreasing full-circle ocean-buffer kernel (`d = 1..=180`) so every
+    // ocean gap has a unique minimum at its exact midpoint and wider gaps always beat narrower ones.
+    const BUFFER_HALF: usize = NUM_BINS / 2;
+    let mut kernel = [0.0_f32; BUFFER_HALF + 1];
+    for (d, k) in kernel.iter_mut().enumerate().skip(1) {
+        let t = 1.0 - (d as f32 / (BUFFER_HALF as f32 + 1.0));
+        // Blend sharp coastal margin repulsion with gentle full-circle centering.
+        let near = (-(d as f32 / 18.0).powi(2)).exp();
+        *k = near + 0.35 * t * t * t;
+    }
+
+    let mut best_cut_bin = 0usize;
+    let mut best_score = f32::INFINITY;
+
+    for c in 0..NUM_BINS {
+        let prev = (c + NUM_BINS - 1) % NUM_BINS;
+        let next = (c + 1) % NUM_BINS;
+        // Primary objective: minimize land directly sliced at the seam (with immediate ±1° shoulder).
+        let direct_cut = land_bins[c] + 0.35 * (land_bins[prev] + land_bins[next]);
+
+        // Secondary objective: among clean (or equally thin) cuts, prefer the exact midpoint of
+        // the widest continuous ocean gap so landmasses sit centered with maximum edge margin.
+        let mut buffer_penalty = 0.0_f32;
+        for (d, &w) in kernel.iter().enumerate().skip(1) {
+            let left = (c + NUM_BINS - d) % NUM_BINS;
+            let right = (c + d) % NUM_BINS;
+            if d == BUFFER_HALF {
+                // Opposite meridian `c + 180` is counted once rather than twice.
+                buffer_penalty += land_bins[right] * w;
+            } else {
+                buffer_penalty += (land_bins[left] + land_bins[right]) * w;
+            }
+        }
+
+        let score = direct_cut * 1000.0 + buffer_penalty;
+        if score < best_score {
+            best_score = score;
+            best_cut_bin = c;
+        }
+    }
+
+    let cut_deg = best_cut_bin as f32 - 180.0;
+    let central_rad = wrap_longitude((cut_deg + 180.0).to_radians());
+    // Snap tiny noise near 0° cleanly to 0.0.
+    if central_rad.abs() < 1e-4 {
+        0.0
+    } else {
+        central_rad
     }
 }
 
@@ -291,27 +420,45 @@ struct TriVert {
 }
 
 impl SeamSplitMesh {
-    /// Builds a tear-free, pole-safe render mesh from a `PhysicalPlanet` using default metadata.
+    /// Builds a tear-free, pole-safe render mesh from a `PhysicalPlanet` using default metadata (`0°` meridian).
     pub fn from_planet(planet: &PhysicalPlanet) -> Self {
-        Self::from_planet_full(planet, &HashMap::new(), &[], &[], &[], 0.0)
+        Self::from_planet_full_with_meridian(planet, &HashMap::new(), &[], &[], &[], 0.0, 0.0)
     }
 
-    /// Builds a tear-free, pole-safe render mesh from a complete `World` including
-    /// smooth hillshade slopes, plate metadata, climate, biomes, lakes, and locked cells.
+    /// Builds a tear-free, pole-safe render mesh from a `PhysicalPlanet` centered on `central_meridian_rad`.
+    pub fn from_planet_with_meridian(planet: &PhysicalPlanet, central_meridian_rad: f32) -> Self {
+        Self::from_planet_full_with_meridian(
+            planet,
+            &HashMap::new(),
+            &[],
+            &[],
+            &[],
+            0.0,
+            central_meridian_rad,
+        )
+    }
+
+    /// Builds a tear-free, pole-safe render mesh from a complete `World` centered on `0°`.
     pub fn from_world(world: &World) -> Self {
+        Self::from_world_with_meridian(world, 0.0)
+    }
+
+    /// Builds a tear-free, pole-safe render mesh from a complete `World` centered on `central_meridian_rad`,
+    /// including smooth hillshade slopes, plate metadata, climate, biomes, lakes, and locked cells.
+    pub fn from_world_with_meridian(world: &World, central_meridian_rad: f32) -> Self {
         let plate_colors = world.tectonics.plate_color_lookup();
-        Self::from_planet_full(
+        Self::from_planet_full_with_meridian(
             &world.physical,
             &plate_colors,
             &world.climate_diag.current_anomaly_c,
             &world.hydrology.lake_shore_sdf,
             &world.overrides.locked_cells,
             world.hydrology_config.sea_level_offset_m,
+            central_meridian_rad,
         )
     }
 
-    /// Builds a tear-free, pole-safe render mesh with smooth per-vertex hillshade slopes
-    /// and complete tectonic, climate, hydrology, and override metadata.
+    /// Builds a tear-free, pole-safe render mesh centered on `0°` with full metadata.
     pub fn from_planet_full(
         planet: &PhysicalPlanet,
         plate_colors: &HashMap<u16, f32>,
@@ -320,7 +467,30 @@ impl SeamSplitMesh {
         locked_cells: &[bool],
         sea_level_offset_m: f32,
     ) -> Self {
+        Self::from_planet_full_with_meridian(
+            planet,
+            plate_colors,
+            current_anomaly_c,
+            lake_depth_m,
+            locked_cells,
+            sea_level_offset_m,
+            0.0,
+        )
+    }
+
+    /// Builds a tear-free, pole-safe render mesh with smooth per-vertex hillshade slopes,
+    /// complete tectonic/climate/hydrology/override metadata, and seam cut along `central_meridian_rad ± PI`.
+    pub fn from_planet_full_with_meridian(
+        planet: &PhysicalPlanet,
+        plate_colors: &HashMap<u16, f32>,
+        current_anomaly_c: &[f32],
+        lake_depth_m: &[f32],
+        locked_cells: &[bool],
+        sea_level_offset_m: f32,
+        central_meridian_rad: f32,
+    ) -> Self {
         let n = planet.positions.len();
+        let (sin_cm, cos_cm) = central_meridian_rad.sin_cos();
 
         // Compute smooth local East/North elevation gradients, plate boundaries, and wind projections.
         let derived: Vec<(f32, f32, f32, f32, f32)> = (0..n)
@@ -390,7 +560,8 @@ impl SeamSplitMesh {
                 -500.0
             };
             TriVert {
-                pos: planet.positions[i],
+                // Rotate into map frame so all polar & antimeridian clipping happens against x'=0, z'<0.
+                pos: rotate_lon_to_map_frame(planet.positions[i], cos_cm, sin_cm),
                 elev: planet.elevation[i],
                 slope_e,
                 slope_n,
@@ -420,7 +591,7 @@ impl SeamSplitMesh {
                         mapped
                     } else {
                         let (lat_rad, lon_rad) = vec3_to_lat_lon(tv.pos);
-                        let new_idx = push_vert(&mut vertices, tv, lat_rad, lon_rad);
+                        let new_idx = push_vert(&mut vertices, tv, lat_rad, lon_rad, cos_cm, sin_cm);
                         base_index_map[orig_idx as usize] = new_idx;
                         new_idx
                     };
@@ -429,12 +600,20 @@ impl SeamSplitMesh {
                 continue;
             }
 
-            // Slow path: split polar enclosure first, then clip along the antimeridian plane x = 0, z < 0.
+            // Slow path: split polar enclosure first, then clip along the map-frame antimeridian plane x = 0, z < 0.
             let mut polar_tris = [([va, vb, vc]); 3];
             let polar_count = split_enclosing_pole(va, vb, vc, &mut polar_tris);
 
             for tri in polar_tris.iter().take(polar_count) {
-                emit_antimeridian_safe_triangle(tri[0], tri[1], tri[2], &mut vertices, &mut indices);
+                emit_antimeridian_safe_triangle(
+                    tri[0],
+                    tri[1],
+                    tri[2],
+                    cos_cm,
+                    sin_cm,
+                    &mut vertices,
+                    &mut indices,
+                );
             }
         }
 
@@ -535,6 +714,8 @@ fn emit_antimeridian_safe_triangle(
     a: TriVert,
     b: TriVert,
     c: TriVert,
+    cos_cm: f32,
+    sin_cm: f32,
     vertices: &mut Vec<SeamSplitVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -546,7 +727,7 @@ fn emit_antimeridian_safe_triangle(
     if !crosses_x0 {
         // Decide whether boundary vertices lying on `x = 0, z < 0` belong to East (+PI) or West (-PI).
         let side_east = (a.pos.x + b.pos.x + c.pos.x) >= 0.0;
-        emit_single_side_triangle(a, b, c, side_east, vertices, indices);
+        emit_single_side_triangle(a, b, c, side_east, cos_cm, sin_cm, vertices, indices);
         return;
     }
 
@@ -564,6 +745,8 @@ fn emit_antimeridian_safe_triangle(
                     clipped[k],
                     clipped[k + 1],
                     side_east,
+                    cos_cm,
+                    sin_cm,
                     vertices,
                     indices,
                 );
@@ -658,6 +841,8 @@ fn emit_single_side_triangle(
     b: TriVert,
     c: TriVert,
     side_east: bool,
+    cos_cm: f32,
+    sin_cm: f32,
     vertices: &mut Vec<SeamSplitVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -683,10 +868,10 @@ fn emit_single_side_triangle(
         // Emit polar trapezoid `(u, v, p_v, p_u)` as two CCW triangles `(u, v, p_v)` and `(u, p_v, p_u)`.
         // In 3D Globe mode `p_u.position == p_v.position == (0, ±1, 0)`, so `(u, p_v, p_u)` has zero area
         // and `(u, v, p_v)` is the exact original spherical triangle!
-        let iu = push_vert(vertices, u, lat_u, lon_u);
-        let iv = push_vert(vertices, v, lat_v, lon_v);
-        let ipv = push_vert(vertices, p, lat_p, lon_v);
-        let ipu = push_vert(vertices, p, lat_p, lon_u);
+        let iu = push_vert(vertices, u, lat_u, lon_u, cos_cm, sin_cm);
+        let iv = push_vert(vertices, v, lat_v, lon_v, cos_cm, sin_cm);
+        let ipv = push_vert(vertices, p, lat_p, lon_v, cos_cm, sin_cm);
+        let ipu = push_vert(vertices, p, lat_p, lon_u, cos_cm, sin_cm);
 
         indices.extend_from_slice(&[iu, iv, ipv, iu, ipv, ipu]);
         return;
@@ -696,9 +881,9 @@ fn emit_single_side_triangle(
     let (lat_b, lon_b) = lat_lon_on_side(b.pos, side_east);
     let (lat_c, lon_c) = lat_lon_on_side(c.pos, side_east);
 
-    let ia = push_vert(vertices, a, lat_a, lon_a);
-    let ib = push_vert(vertices, b, lat_b, lon_b);
-    let ic = push_vert(vertices, c, lat_c, lon_c);
+    let ia = push_vert(vertices, a, lat_a, lon_a, cos_cm, sin_cm);
+    let ib = push_vert(vertices, b, lat_b, lon_b, cos_cm, sin_cm);
+    let ic = push_vert(vertices, c, lat_c, lon_c, cos_cm, sin_cm);
     indices.extend_from_slice(&[ia, ib, ic]);
 }
 
@@ -719,10 +904,13 @@ fn push_vert(
     tv: TriVert,
     lat_rad: f32,
     lon_rad: f32,
+    cos_cm: f32,
+    sin_cm: f32,
 ) -> u32 {
     let idx = vertices.len() as u32;
     vertices.push(SeamSplitVertex {
-        position: tv.pos,
+        // Un-rotate back to true 3D sphere coordinates so 3D Globe & Auto morph stay exact.
+        position: rotate_lon_to_world_frame(tv.pos, cos_cm, sin_cm),
         lat_rad,
         lon_rad,
         elevation: tv.elev,
@@ -883,5 +1071,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn seam_split_mesh_with_shifted_meridian_is_tear_free_and_preserves_3d_positions() {
+        let world = World::new(7);
+        for deg in [-135.0_f32, -42.0, 73.5, 180.0] {
+            let cm = deg.to_radians();
+            let mesh = SeamSplitMesh::from_planet_with_meridian(&world.physical, cm);
+            assert_eq!(mesh.indices.len() % 3, 0);
+            for tri in mesh.indices.chunks_exact(3) {
+                let a = mesh.vertices[tri[0] as usize];
+                let b = mesh.vertices[tri[1] as usize];
+                let c = mesh.vertices[tri[2] as usize];
+                let min_lon = a.lon_rad.min(b.lon_rad).min(c.lon_rad);
+                let max_lon = a.lon_rad.max(b.lon_rad).max(c.lon_rad);
+                assert!(
+                    (max_lon - min_lon) < PI - 1e-3,
+                    "Meridian {deg}° seam tearing: lon span {:.2}°",
+                    (max_lon - min_lon).to_degrees()
+                );
+                // Check that un-rotated 3D position agrees with (lat, wrap(lon_map + cm)) for non-poles.
+                for v in [a, b, c] {
+                    if v.position.y.abs() < 0.999 {
+                        let (lat_true, lon_true) = vec3_to_lat_lon(v.position);
+                        let expected_lon = wrap_longitude(v.lon_rad + cm);
+                        let diff = wrap_longitude(lon_true - expected_lon).abs();
+                        assert!(
+                            (lat_true - v.lat_rad).abs() < 1e-4 && diff < 1e-4,
+                            "3D/2D mismatch at meridian {deg}°: lat diff {}, lon diff {}",
+                            (lat_true - v.lat_rad).abs(),
+                            diff
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optimal_central_meridian_centers_antimeridian_continent() {
+        let mut planet = PhysicalPlanet::new(4, 1);
+        // Place a single synthetic continent straddling ±180° (lon in [150°, 180°] U [-180°, -150°]).
+        for (i, &pos) in planet.positions.iter().enumerate() {
+            let (lat, lon) = vec3_to_lat_lon(pos);
+            let is_land = lat.abs() < 40.0_f32.to_radians() && lon.abs() > 150.0_f32.to_radians();
+            planet.elevation[i] = if is_land { 1200.0 } else { -3000.0 };
+        }
+        let cm = find_optimal_central_meridian(&planet, 0.0);
+        // Optimal central meridian should be near ±180° (so cut is near 0° in open ocean).
+        let dist_from_180 = wrap_longitude(cm - PI).abs().to_degrees();
+        assert!(
+            dist_from_180 < 5.0,
+            "Expected central meridian near ±180°, got {:.1}°",
+            cm.to_degrees()
+        );
     }
 }

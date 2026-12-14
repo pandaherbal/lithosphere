@@ -65,6 +65,7 @@ pub fn paint_viewport_labels(
     camera: &GlobeCamera,
     view_mode: ViewMode,
     flat_projection: FlatProjection,
+    central_meridian_rad: f32,
     visual_mode: VisualMode,
     theme: ThemeMode,
 ) {
@@ -109,6 +110,7 @@ pub fn paint_viewport_labels(
             viewport_rect,
             locked_flat,
             flat_projection,
+            central_meridian_rad,
             morph_t,
             view_proj,
             eye,
@@ -206,6 +208,7 @@ fn project_label_to_screen(
     viewport_rect: Rect,
     locked_flat: bool,
     flat_projection: FlatProjection,
+    central_meridian_rad: f32,
     morph_t: f32,
     view_proj: glam::Mat4,
     eye: Vec3,
@@ -219,7 +222,7 @@ fn project_label_to_screen(
     half_h: f32,
 ) -> Option<(Pos2, f32)> {
     if locked_flat {
-        let xy = flat_projection.forward(lbl.lat_rad, lbl.lon_rad);
+        let xy = flat_projection.forward_centered(lbl.lat_rad, lbl.lon_rad, central_meridian_rad);
         let ndc_x = (xy.x - flat_center.x) / half_w.max(1e-5);
         let ndc_y = (xy.y - flat_center.y) / half_h.max(1e-5);
         if ndc_x.abs() > 1.05 || ndc_y.abs() > 1.05 {

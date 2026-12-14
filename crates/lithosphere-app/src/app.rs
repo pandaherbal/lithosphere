@@ -16,8 +16,9 @@ use lithosphere_core::{
     ClimateConfig, DEFAULT_SUBDIVISION_LEVEL, DirtyStages, ExportVisualStyle, FlatProjection,
     HydrologyConfig, LithoProjectFile, MAX_SUBDIVISION_LEVEL, PaintBrushTool, PoliticalEra,
     ProjectPreferences, ProjectionExportConfig, TectonicConfig, WilsonStatus, World,
-    WorldStartMode, XyzTileExportConfig, export_heightmap_16bit_png, export_projection_png,
-    export_xyz_tiles, load_project_file, save_project_file,
+    WorldStartMode, XyzTileExportConfig, export_heightmap_16bit_png_with_meridian,
+    export_projection_png, export_xyz_tiles, find_optimal_central_meridian, load_project_file,
+    save_project_file, wrap_longitude,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -328,6 +329,9 @@ enum WorkerRequest {
         hydrology: HydrologyConfig,
     },
     SubdivideToHighRes,
+    SetCentralMeridian {
+        central_meridian_rad: f32,
+    },
     SaveProject {
         path: PathBuf,
         preferences: ProjectPreferences,
@@ -344,6 +348,7 @@ enum WorkerRequest {
         path: PathBuf,
         width: u32,
         height: u32,
+        central_meridian_rad: f32,
     },
     ExportXyzTiles {
         dir: PathBuf,
@@ -355,6 +360,10 @@ enum WorkerResponse {
     WorldUpdated {
         world: Box<World>,
         mesh: GpuMeshPayload,
+    },
+    MeshRebuilt {
+        mesh: GpuMeshPayload,
+        central_meridian_rad: f32,
     },
     ProjectLoaded {
         world: Box<World>,
@@ -389,6 +398,10 @@ pub struct LithosphereApp {
     pub label_visibility: LabelVisibility,
     pub view_mode: ViewMode,
     pub flat_projection: FlatProjection,
+    /// Target flat-map central meridian in radians (`(-PI, PI]`), used for UI & exports.
+    pub flat_central_meridian_rad: f32,
+    /// Central meridian matching the currently uploaded GPU planet/river mesh.
+    gpu_central_meridian_rad: f32,
     pub visual_mode: VisualMode,
     pub scientific_overlay: ScientificOverlay,
     pub country_label_mode: CountryLabelMode,
@@ -460,6 +473,7 @@ impl LithosphereApp {
         let (resp_tx, worker_rx) = crossbeam_channel::unbounded::<WorkerResponse>();
         let repaint_ctx = cc.egui_ctx.clone();
         let mut worker_world = world.clone();
+        let mut worker_meridian_rad: f32 = 0.0;
 
         let make_ui_snapshot = |w: &World| -> Box<World> {
             let mut snap = w.clone();
@@ -508,7 +522,8 @@ impl LithosphereApp {
                                 },
                             );
                             worker_world = w;
-                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let mesh =
+                                Arc::new(GpuWorldMeshes::build(&worker_world, worker_meridian_rad));
                             let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                 world: make_ui_snapshot(&worker_world),
                                 mesh,
@@ -517,7 +532,8 @@ impl LithosphereApp {
                         }
                         WorkerRequest::StepTectonics { dt_myr } => {
                             worker_world.step_tectonics(dt_myr);
-                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let mesh =
+                                Arc::new(GpuWorldMeshes::build(&worker_world, worker_meridian_rad));
                             let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                 world: make_ui_snapshot(&worker_world),
                                 mesh,
@@ -562,7 +578,10 @@ impl LithosphereApp {
                                 ));
                                 repaint_ctx.request_repaint();
                                 worker_world.rebuild_surface_and_hydrology();
-                                let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                                let mesh = Arc::new(GpuWorldMeshes::build(
+                                    &worker_world,
+                                    worker_meridian_rad,
+                                ));
                                 let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                     world: make_ui_snapshot(&worker_world),
                                     mesh,
@@ -596,7 +615,10 @@ impl LithosphereApp {
                                 strength,
                                 flatten_target_m,
                             ) {
-                                let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                                let mesh = Arc::new(GpuWorldMeshes::build(
+                                    &worker_world,
+                                    worker_meridian_rad,
+                                ));
                                 let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                     world: make_ui_snapshot(&worker_world),
                                     mesh,
@@ -607,7 +629,8 @@ impl LithosphereApp {
                         WorkerRequest::ClearTerrainOverrides => {
                             worker_world.overrides.clear_terrain_edits();
                             worker_world.rebuild_surface_and_hydrology();
-                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let mesh =
+                                Arc::new(GpuWorldMeshes::build(&worker_world, worker_meridian_rad));
                             let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                 world: make_ui_snapshot(&worker_world),
                                 mesh,
@@ -616,7 +639,8 @@ impl LithosphereApp {
                         }
                         WorkerRequest::SmoothSawtooth => {
                             let polished = worker_world.smooth_sawtooth_coastlines();
-                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let mesh =
+                                Arc::new(GpuWorldMeshes::build(&worker_world, worker_meridian_rad));
                             let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                 world: make_ui_snapshot(&worker_world),
                                 mesh,
@@ -633,7 +657,8 @@ impl LithosphereApp {
                             worker_world.climate_config = climate;
                             worker_world.hydrology_config = hydrology;
                             worker_world.rebuild_surface_and_hydrology();
-                            let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                            let mesh =
+                                Arc::new(GpuWorldMeshes::build(&worker_world, worker_meridian_rad));
                             let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                 world: make_ui_snapshot(&worker_world),
                                 mesh,
@@ -642,13 +667,28 @@ impl LithosphereApp {
                         }
                         WorkerRequest::SubdivideToHighRes => {
                             if worker_world.subdivide_to_high_res() {
-                                let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                                let mesh = Arc::new(GpuWorldMeshes::build(
+                                    &worker_world,
+                                    worker_meridian_rad,
+                                ));
                                 let _ = resp_tx.send(WorkerResponse::WorldUpdated {
                                     world: make_ui_snapshot(&worker_world),
                                     mesh,
                                 });
                                 repaint_ctx.request_repaint();
                             }
+                        }
+                        WorkerRequest::SetCentralMeridian {
+                            central_meridian_rad,
+                        } => {
+                            worker_meridian_rad = central_meridian_rad;
+                            let mesh =
+                                Arc::new(GpuWorldMeshes::build(&worker_world, worker_meridian_rad));
+                            let _ = resp_tx.send(WorkerResponse::MeshRebuilt {
+                                mesh,
+                                central_meridian_rad: worker_meridian_rad,
+                            });
+                            repaint_ctx.request_repaint();
                         }
                         WorkerRequest::SaveProject { path, preferences } => {
                             let proj = LithoProjectFile {
@@ -675,7 +715,10 @@ impl LithosphereApp {
                         WorkerRequest::LoadProject { path } => match load_project_file(&path) {
                             Ok(loaded) => {
                                 worker_world = loaded.world;
-                                let mesh = Arc::new(GpuWorldMeshes::build(&worker_world));
+                                let mesh = Arc::new(GpuWorldMeshes::build(
+                                    &worker_world,
+                                    worker_meridian_rad,
+                                ));
                                 let _ = resp_tx.send(WorkerResponse::ProjectLoaded {
                                     world: make_ui_snapshot(&worker_world),
                                     preferences: loaded.preferences,
@@ -726,7 +769,14 @@ impl LithosphereApp {
                             path,
                             width,
                             height,
-                        } => match export_heightmap_16bit_png(&worker_world, &path, width, height) {
+                            central_meridian_rad,
+                        } => match export_heightmap_16bit_png_with_meridian(
+                            &worker_world,
+                            &path,
+                            width,
+                            height,
+                            central_meridian_rad,
+                        ) {
                             Ok(()) => {
                                 let name = path
                                     .file_name()
@@ -794,6 +844,8 @@ impl LithosphereApp {
             label_visibility: LabelVisibility::default(),
             view_mode: ViewMode::Auto,
             flat_projection: FlatProjection::WebMercator,
+            flat_central_meridian_rad: 0.0,
+            gpu_central_meridian_rad: 0.0,
             visual_mode: VisualMode::Satellite,
             scientific_overlay: ScientificOverlay::TectonicPlates,
             country_label_mode: CountryLabelMode::LongFormal,
@@ -868,9 +920,11 @@ impl LithosphereApp {
         self.view_mode = next_mode;
 
         if next_mode == ViewMode::Flat && prev != ViewMode::Flat {
-            self.camera.sync_for_flat_mode(self.flat_projection);
+            self.camera
+                .sync_for_flat_mode(self.flat_projection, self.gpu_central_meridian_rad);
         } else if prev == ViewMode::Flat && next_mode != ViewMode::Flat {
-            self.camera.sync_for_globe_mode(self.flat_projection);
+            self.camera
+                .sync_for_globe_mode(self.flat_projection, self.gpu_central_meridian_rad);
         }
     }
 
@@ -886,6 +940,64 @@ impl LithosphereApp {
             self.camera.flat_center = new_xy;
         }
         self.camera.clamp_flat_for_projection(proj);
+    }
+
+    /// Sets the flat-map central meridian (in radians) and rebuilds the seam-split mesh off-thread.
+    pub fn set_flat_central_meridian(&mut self, meridian_rad: f32, recenter_camera: bool) {
+        let mut wrapped = wrap_longitude(meridian_rad);
+        if wrapped.abs() < 1e-4 {
+            wrapped = 0.0;
+        }
+        let changed = (self.flat_central_meridian_rad - wrapped).abs() > 1e-5;
+        self.flat_central_meridian_rad = wrapped;
+        if recenter_camera {
+            self.camera.cancel_inertia();
+            self.camera.flat_center = glam::Vec2::ZERO;
+            self.camera.target_flat_center = glam::Vec2::ZERO;
+        }
+        if changed || (self.gpu_central_meridian_rad - wrapped).abs() > 1e-5 {
+            let _ = self.worker_tx.send(WorkerRequest::SetCentralMeridian {
+                central_meridian_rad: wrapped,
+            });
+        }
+    }
+
+    /// Finds the optimal central meridian that minimizes land sliced across the flat-map edges
+    /// and recenters the flat viewport on it.
+    pub fn auto_adjust_flat_frame(&mut self) {
+        let best = find_optimal_central_meridian(&self.world.physical, self.sea_level_offset_m);
+        self.set_flat_central_meridian(best, true);
+        let label = Self::format_central_meridian(self.flat_central_meridian_rad);
+        self.status_toast = Some((
+            format!("Framed flat map at {label}"),
+            false,
+            Instant::now(),
+        ));
+    }
+
+    /// Nudges the flat-map central meridian by `delta_deg` degrees (wrapping cleanly around ±180°).
+    pub fn nudge_flat_central_meridian_deg(&mut self, delta_deg: f32) {
+        let next = wrap_longitude(self.flat_central_meridian_rad + delta_deg.to_radians());
+        self.set_flat_central_meridian(next, false);
+    }
+
+    /// Resets the flat-map central meridian back to the 0° Prime Meridian.
+    pub fn reset_flat_central_meridian(&mut self) {
+        self.set_flat_central_meridian(0.0, true);
+    }
+
+    /// Formats a central meridian angle in radians as a concise cartographic label (e.g. `142° E`, `38° W`, `0°`).
+    pub fn format_central_meridian(rad: f32) -> String {
+        let deg = rad.to_degrees().round() as i32;
+        if deg == 0 {
+            "0°".to_string()
+        } else if deg.abs() == 180 {
+            "180°".to_string()
+        } else if deg > 0 {
+            format!("{deg}° E")
+        } else {
+            format!("{}° W", -deg)
+        }
     }
 
     pub fn randomize_seed(&mut self) {
@@ -1065,6 +1177,7 @@ impl LithosphereApp {
     pub fn reset_style_settings_to_default(&mut self, ctx: &egui::Context) {
         self.set_view_mode(ViewMode::Auto);
         self.set_flat_projection(FlatProjection::WebMercator);
+        self.set_flat_central_meridian(0.0, false);
         self.visual_mode = VisualMode::Satellite;
         self.scientific_overlay = ScientificOverlay::TectonicPlates;
         self.country_label_mode = CountryLabelMode::LongFormal;
@@ -1166,6 +1279,7 @@ impl LithosphereApp {
                 include_rivers: self.show_rivers,
                 show_plate_boundaries: self.show_plate_boundaries,
                 dark_background: self.theme == ThemeMode::BlueprintDark,
+                central_meridian_rad: self.flat_central_meridian_rad,
             };
             let _ = self.worker_tx.send(WorkerRequest::ExportProjectionPng {
                 path,
@@ -1206,6 +1320,7 @@ impl LithosphereApp {
                 include_rivers: self.export_outline_rivers,
                 show_plate_boundaries: false,
                 dark_background: false,
+                central_meridian_rad: self.flat_central_meridian_rad,
             };
             let _ = self.worker_tx.send(WorkerRequest::ExportProjectionPng {
                 path,
@@ -1234,6 +1349,7 @@ impl LithosphereApp {
                 path,
                 width,
                 height,
+                central_meridian_rad: self.flat_central_meridian_rad,
             });
         }
     }
@@ -1256,6 +1372,7 @@ impl LithosphereApp {
                 tile_size: self.export_tile_size,
                 include_rivers: self.show_rivers,
                 show_plate_boundaries: self.show_plate_boundaries,
+                central_meridian_rad: self.flat_central_meridian_rad,
             };
             let _ = self
                 .worker_tx
@@ -1288,6 +1405,13 @@ impl LithosphereApp {
                     self.pending_gpu_mesh = Some(mesh);
                     self.dirty = DirtyStages::all_clean();
                     self.worker_busy = false;
+                }
+                WorkerResponse::MeshRebuilt {
+                    mesh,
+                    central_meridian_rad,
+                } => {
+                    self.pending_gpu_mesh = Some(mesh);
+                    self.gpu_central_meridian_rad = central_meridian_rad;
                 }
                 WorkerResponse::ProjectLoaded {
                     world,
@@ -1442,6 +1566,7 @@ impl eframe::App for LithosphereApp {
                             &self.camera,
                             self.view_mode,
                             self.flat_projection,
+                            self.gpu_central_meridian_rad,
                             viewport_rect,
                             pos,
                             &self.world,
@@ -1626,6 +1751,7 @@ impl eframe::App for LithosphereApp {
                             self.world.physical.level as f32,
                         ]
                     },
+                    frame_params: [self.gpu_central_meridian_rad, 0.0, 0.0, 0.0],
                 };
 
                 let show_winds_now = self.show_wind_streams
@@ -1641,11 +1767,19 @@ impl eframe::App for LithosphereApp {
                     let mut idxs = Vec::new();
                     if show_currents_now {
                         self.current_system.step(dt);
-                        self.current_system.append_gpu_mesh(&mut verts, &mut idxs);
+                        self.current_system.append_gpu_mesh(
+                            self.gpu_central_meridian_rad,
+                            &mut verts,
+                            &mut idxs,
+                        );
                     }
                     if show_winds_now {
                         self.wind_system.step(dt);
-                        self.wind_system.append_gpu_mesh(&mut verts, &mut idxs);
+                        self.wind_system.append_gpu_mesh(
+                            self.gpu_central_meridian_rad,
+                            &mut verts,
+                            &mut idxs,
+                        );
                     }
                     ctx.request_repaint_after(Duration::from_millis(16));
                     Some(Arc::new((verts, idxs)))
@@ -1675,6 +1809,7 @@ impl eframe::App for LithosphereApp {
                         &self.camera,
                         self.view_mode,
                         self.flat_projection,
+                        self.gpu_central_meridian_rad,
                         self.visual_mode,
                         self.theme,
                     );

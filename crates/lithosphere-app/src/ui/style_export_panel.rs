@@ -31,12 +31,21 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
     ui.add_space(8.0);
 
     // Card 2: Export 2D Projection PNG
+    let frame_suffix = if app.flat_central_meridian_rad.abs() > 1e-4 {
+        format!(
+            " · Frame {}",
+            LithosphereApp::format_central_meridian(app.flat_central_meridian_rad)
+        )
+    } else {
+        String::new()
+    };
     inspector_card(ui, palette, "Export 2D Map (PNG)", |ui| {
         ui.label(
             egui::RichText::new(format!(
-                "Uses active style ({}) & projection ({})",
+                "Uses active style ({}) & projection ({}){}",
                 app.visual_mode.short_label(),
-                app.flat_projection.short_label()
+                app.flat_projection.short_label(),
+                frame_suffix
             ))
             .size(10.5)
             .color(palette.secondary_text),
@@ -66,9 +75,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
     inspector_card(ui, palette, "Export Blank Outline (PNG)", |ui| {
         ui.label(
             egui::RichText::new(format!(
-                "Plain white + black outlines (coasts, inner seas & lakes) · {} · Sea {:+.0} m",
+                "Plain white + black outlines (coasts, inner seas & lakes) · {} · Sea {:+.0} m{}",
                 app.flat_projection.short_label(),
-                app.sea_level_offset_m
+                app.sea_level_offset_m,
+                frame_suffix
             ))
             .size(10.5)
             .color(palette.secondary_text),

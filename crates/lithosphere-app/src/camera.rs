@@ -187,7 +187,7 @@ impl GlobeCamera {
     }
 
     /// Syncs the flat orthographic camera when switching into `ViewMode::Flat`.
-    pub fn sync_for_flat_mode(&mut self, projection: FlatProjection) {
+    pub fn sync_for_flat_mode(&mut self, projection: FlatProjection, central_meridian_rad: f32) {
         self.cancel_inertia();
         if self.zoom <= 2.2 {
             // Frame the entire projection cleanly when switching from wide globe view.
@@ -195,16 +195,18 @@ impl GlobeCamera {
             self.flat_center = Vec2::ZERO;
             self.target_zoom = 1.0;
         } else {
-            let projected = projection.forward(self.center_lat, self.center_lon);
+            let projected =
+                projection.forward_centered(self.center_lat, self.center_lon, central_meridian_rad);
             self.target_flat_center = projected;
             self.flat_center = projected;
         }
     }
 
     /// Syncs the spherical globe center when leaving `ViewMode::Flat`.
-    pub fn sync_for_globe_mode(&mut self, projection: FlatProjection) {
+    pub fn sync_for_globe_mode(&mut self, projection: FlatProjection, central_meridian_rad: f32) {
         self.cancel_inertia();
-        if let Some((lat, lon)) = projection.inverse(self.flat_center) {
+        if let Some((lat, lon)) = projection.inverse_centered(self.flat_center, central_meridian_rad)
+        {
             self.target_lat = lat.clamp(-MAX_LAT_RAD, MAX_LAT_RAD);
             self.target_lon = wrap_angle(lon);
         }

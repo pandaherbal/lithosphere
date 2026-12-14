@@ -2,8 +2,8 @@
 //! with barycentric spherical triangle sampling and `tiny-skia` vector river rasterization
 //! (ARCHITECTURE.md §7, Phase 5).
 
-use crate::hydrology::river_segment_crosses_antimeridian;
-use crate::projection::FlatProjection;
+use crate::hydrology::river_segment_crosses_seam;
+use crate::projection::{FlatProjection, wrap_longitude};
 use crate::sphere::{NO_NEIGHBOR, lat_lon_to_vec3};
 use crate::tectonics::{MAX_ELEVATION_M, MIN_ELEVATION_M};
 use crate::world::World;
@@ -41,6 +41,8 @@ pub struct ProjectionExportConfig {
     pub include_rivers: bool,
     pub show_plate_boundaries: bool,
     pub dark_background: bool,
+    /// Central meridian in radians (`0.0` = Prime Meridian, cut at `±180°`).
+    pub central_meridian_rad: f32,
 }
 
 impl Default for ProjectionExportConfig {
@@ -53,6 +55,7 @@ impl Default for ProjectionExportConfig {
             include_rivers: true,
             show_plate_boundaries: false,
             dark_background: false,
+            central_meridian_rad: 0.0,
         }
     }
 }
@@ -68,6 +71,8 @@ pub struct XyzTileExportConfig {
     pub tile_size: u32,
     pub include_rivers: bool,
     pub show_plate_boundaries: bool,
+    /// Central meridian in radians (`0.0` = Prime Meridian, cut at `±180°`).
+    pub central_meridian_rad: f32,
 }
 
 impl Default for XyzTileExportConfig {
@@ -79,6 +84,7 @@ impl Default for XyzTileExportConfig {
             tile_size: 256,
             include_rivers: true,
             show_plate_boundaries: false,
+            central_meridian_rad: 0.0,
         }
     }
 }
@@ -404,7 +410,9 @@ pub fn export_projection_png(
             (0..w).map(move |px| {
                 let nx = 2.0 * ((px as f32 + 0.5) / w as f32) - 1.0;
                 let map_x = nx * max_x;
-                let (lat, lon) = cfg.projection.inverse(Vec2::new(map_x, map_y))?;
+                let (lat, lon) = cfg
+                    .projection
+                    .inverse_centered(Vec2::new(map_x, map_y), cfg.central_meridian_rad)?;
                 let dir = lat_lon_to_vec3(lat, lon);
                 Some((sampler_ref.sample(dir, &mut hint), lat, lon))
             })
@@ -525,8 +533,11 @@ pub fn export_projection_png(
             cfg.style,
             px_scale,
             1_400.0,
+            cfg.central_meridian_rad,
             |lat, lon| {
-                let xy = cfg.projection.forward(lat, lon);
+                let xy = cfg
+                    .projection
+                    .forward_centered(lat, lon, cfg.central_meridian_rad);
                 let sx = (xy.x / max_x * 0.5 + 0.5) * cfg.width as f32;
                 let sy = (0.5 - xy.y / max_y * 0.5) * cfg.height as f32;
                 (sx, sy)
@@ -543,6 +554,17 @@ pub fn export_heightmap_16bit_png(
     path: &Path,
     width: u32,
     height: u32,
+) -> Result<(), ExportError> {
+    export_heightmap_16bit_png_with_meridian(world, path, width, height, 0.0)
+}
+
+/// Exports a lossless 16-bit grayscale equirectangular heightmap PNG centered on `central_meridian_rad`.
+pub fn export_heightmap_16bit_png_with_meridian(
+    world: &World,
+    path: &Path,
+    width: u32,
+    height: u32,
+    central_meridian_rad: f32,
 ) -> Result<(), ExportError> {
     if width == 0 || height == 0 {
         return Err(ExportError::InvalidDimensions(width, height));
@@ -561,7 +583,9 @@ pub fn export_heightmap_16bit_png(
             let mut hint = 0u32;
             let lat = (0.5 - (py as f32 + 0.5) / h as f32) * PI;
             for px in 0..w {
-                let lon = ((px as f32 + 0.5) / w as f32 - 0.5) * (2.0 * PI);
+                let lon = wrap_longitude(
+                    ((px as f32 + 0.5) / w as f32 - 0.5) * (2.0 * PI) + central_meridian_rad,
+                );
                 let dir = lat_lon_to_vec3(lat, lon);
                 let elev = sampler.sample_elevation(dir, &mut hint);
                 let norm = ((elev - MIN_ELEVATION_M) / span).clamp(0.0, 1.0);
@@ -651,7 +675,7 @@ where
                 let lat = merc_y.sinh().atan();
                 for px in 0..sw {
                     let u = (tx as f32 + (px as f32 + 0.5) / ts as f32) / n_tiles;
-                    let lon = (u * 2.0 - 1.0) * PI;
+                    let lon = wrap_longitude((u * 2.0 - 1.0) * PI + cfg.central_meridian_rad);
                     let dir = lat_lon_to_vec3(lat, lon);
                     grid.push((sampler.sample(dir, &mut hint), lat, lon));
                 }
@@ -708,8 +732,10 @@ where
                     cfg.style,
                     px_scale,
                     min_flux,
+                    cfg.central_meridian_rad,
                     |lat, lon| {
-                        let merc = FlatProjection::WebMercator.forward(lat, lon);
+                        let merc = FlatProjection::WebMercator
+                            .forward_centered(lat, lon, cfg.central_meridian_rad);
                         let global_x = (merc.x / (2.0 * PI) + 0.5) * n_tiles;
                         let global_y = (0.5 - merc.y / (2.0 * PI)) * n_tiles;
                         let sx = (global_x - tile_origin_x) * tile_size as f32;
@@ -739,6 +765,7 @@ fn rasterize_rivers_on_pixmap<P>(
     style: ExportVisualStyle,
     width_scale: f32,
     min_flux: f32,
+    central_meridian_rad: f32,
     project_px: P,
 ) where
     P: Fn(f32, f32) -> (f32, f32),
@@ -784,7 +811,7 @@ fn rasterize_rivers_on_pixmap<P>(
         for seg in river.points.windows(2) {
             let a = seg[0];
             let b = seg[1];
-            if river_segment_crosses_antimeridian(a, b) {
+            if river_segment_crosses_seam(a, b, central_meridian_rad) {
                 if has_seg && any_visible {
                     if let Some(path) = pb.finish() {
                         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -1408,6 +1435,7 @@ mod tests {
                 include_rivers: true,
                 show_plate_boundaries: false,
                 dark_background: false,
+                central_meridian_rad: 0.0,
             },
         )
         .expect("export Robinson PNG");
@@ -1438,6 +1466,7 @@ mod tests {
                 tile_size: 128,
                 include_rivers: true,
                 show_plate_boundaries: false,
+                central_meridian_rad: 0.0,
             },
             |_done, _total| {
                 progress_hits.fetch_add(1, Ordering::Relaxed);
@@ -1470,6 +1499,7 @@ mod tests {
             include_rivers: false,
             show_plate_boundaries: false,
             dark_background: false,
+            central_meridian_rad: 0.0,
         };
 
         let out_0 = tmp_dir.join("outline_0m.png");

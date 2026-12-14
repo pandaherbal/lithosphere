@@ -34,6 +34,7 @@ struct PlanetUniforms {
     visual_params: vec4<f32>,
     brush_viewport: vec4<f32>,
     seed_params: vec4<f32>,
+    frame_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -123,7 +124,7 @@ fn project_wind_point(pos: vec3<f32>, lat_lon: vec2<f32>) -> vec4<f32> {
     let lift = 1.0032;
     var world_pos = pos * lift;
     if (morph_t > 0.0001) {
-        let p_merc = project_mercator(lat_lon.x, lat_lon.y);
+        let p_merc = project_mercator(lat_lon.x, lat_lon.y + u.frame_params.x);
         let raw_dlon = p_merc.x - u.morph_east_merc_x.w;
         let wrapped_dlon = raw_dlon - (2.0 * PI) * round(raw_dlon / (2.0 * PI));
         let merc_scale = u.morph_center_dir_scale.w;

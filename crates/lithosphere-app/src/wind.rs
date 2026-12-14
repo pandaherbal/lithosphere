@@ -191,16 +191,21 @@ impl WindParticleSystem {
 
     /// Builds the current frame's GPU ribbon vertex & index buffers for all active wind trails.
     #[allow(dead_code)]
-    pub fn build_gpu_mesh(&self) -> (Vec<WindTrailVertex>, Vec<u32>) {
+    pub fn build_gpu_mesh(&self, central_meridian_rad: f32) -> (Vec<WindTrailVertex>, Vec<u32>) {
         let max_segs = self.particles.len() * (TRAIL_LEN - 1);
         let mut vertices = Vec::with_capacity(max_segs * 4);
         let mut indices = Vec::with_capacity(max_segs * 6);
-        self.append_gpu_mesh(&mut vertices, &mut indices);
+        self.append_gpu_mesh(central_meridian_rad, &mut vertices, &mut indices);
         (vertices, indices)
     }
 
     /// Appends all active wind trail ribbons into shared GPU vertex/index buffers.
-    pub fn append_gpu_mesh(&self, vertices: &mut Vec<WindTrailVertex>, indices: &mut Vec<u32>) {
+    pub fn append_gpu_mesh(
+        &self,
+        central_meridian_rad: f32,
+        vertices: &mut Vec<WindTrailVertex>,
+        indices: &mut Vec<u32>,
+    ) {
         for p in &self.particles {
             // Smooth birth fade-in and end-of-life fade-out envelope.
             let life_t = (p.age / p.max_age).clamp(0.0, 1.0);
@@ -216,8 +221,10 @@ impl WindParticleSystem {
                 if (pa - pb).length_squared() < 1e-9 {
                     continue;
                 }
-                let (lat_a, lon_a) = vec3_to_lat_lon(pa);
-                let (lat_b, lon_b) = vec3_to_lat_lon(pb);
+                let (lat_a, lon_a_raw) = vec3_to_lat_lon(pa);
+                let (lat_b, lon_b_raw) = vec3_to_lat_lon(pb);
+                let lon_a = lithosphere_core::wrap_longitude(lon_a_raw - central_meridian_rad);
+                let lon_b = lithosphere_core::wrap_longitude(lon_b_raw - central_meridian_rad);
                 if (lon_a - lon_b).abs() > PI * 0.9 {
                     continue;
                 }
@@ -509,7 +516,12 @@ impl OceanCurrentParticleSystem {
         }
     }
 
-    pub fn append_gpu_mesh(&self, vertices: &mut Vec<WindTrailVertex>, indices: &mut Vec<u32>) {
+    pub fn append_gpu_mesh(
+        &self,
+        central_meridian_rad: f32,
+        vertices: &mut Vec<WindTrailVertex>,
+        indices: &mut Vec<u32>,
+    ) {
         if self.lut.ocean_cells.is_empty() {
             return;
         }
@@ -526,8 +538,10 @@ impl OceanCurrentParticleSystem {
                 if (pa - pb).length_squared() < 1e-9 {
                     continue;
                 }
-                let (lat_a, lon_a) = vec3_to_lat_lon(pa);
-                let (lat_b, lon_b) = vec3_to_lat_lon(pb);
+                let (lat_a, lon_a_raw) = vec3_to_lat_lon(pa);
+                let (lat_b, lon_b_raw) = vec3_to_lat_lon(pb);
+                let lon_a = lithosphere_core::wrap_longitude(lon_a_raw - central_meridian_rad);
+                let lon_b = lithosphere_core::wrap_longitude(lon_b_raw - central_meridian_rad);
                 if (lon_a - lon_b).abs() > PI * 0.9 {
                     continue;
                 }
