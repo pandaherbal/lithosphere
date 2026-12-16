@@ -66,6 +66,8 @@ struct VertexInput {
     @location(5) climate_meta: vec4<f32>,
     // x = is_lake (0/1), y = is_locked (0/1), z = wind_zonal, w = wind_meridional
     @location(6) hydro_meta: vec4<f32>,
+    // x = saline_or_playa (-1..+1), y = wetland_or_reef (0..1), z = basin_hue, w = is_divide
+    @location(7) geo_meta: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -80,6 +82,7 @@ struct VertexOutput {
     @location(7) hydro_meta: vec4<f32>,
     // Shortest wrapped longitude offset from camera center (used in Auto morph to prevent ±180° rips).
     @location(8) wrapped_dlon: f32,
+    @location(9) geo_meta: vec4<f32>,
 };
 
 // ----------------------------------------------------------------------------
@@ -127,11 +130,36 @@ fn project_mollweide(lat: f32, lon: f32) -> vec2<f32> {
     return vec2<f32>(lon * cos(theta), HALF_PI * sin(theta));
 }
 
+fn project_equal_earth(lat: f32, lon: f32) -> vec2<f32> {
+    let clamped_lat = clamp(lat, -HALF_PI, HALF_PI);
+    let theta = asin(clamp(0.8660254 * sin(clamped_lat), -1.0, 1.0));
+    let t2 = theta * theta;
+    let t6 = t2 * t2 * t2;
+    let t8 = t6 * t2;
+    let denom = 1.340264 + 3.0 * -0.081106 * t2 + 7.0 * 0.000893 * t6 + 9.0 * 0.003796 * t8;
+    let norm = 1.1607026;
+    let x = norm * (2.0 * 1.7320508 * lon * cos(theta)) / (3.0 * denom);
+    let y = norm * theta * (1.340264 - 0.081106 * t2 + 0.000893 * t6 + 0.003796 * t8);
+    return vec2<f32>(x, y);
+}
+
+fn project_winkel_tripel(lat: f32, lon: f32) -> vec2<f32> {
+    let clamped_lat = clamp(lat, -HALF_PI, HALF_PI);
+    let alpha = acos(clamp(cos(clamped_lat) * cos(0.5 * lon), -1.0, 1.0));
+    let sinc = select(sin(alpha) / alpha, 1.0, alpha < 1e-5);
+    let norm = 1.2220302;
+    let x = norm * 0.5 * (lon * (2.0 / PI) + (2.0 * cos(clamped_lat) * sin(0.5 * lon)) / sinc);
+    let y = norm * 0.5 * (clamped_lat + sin(clamped_lat) / sinc);
+    return vec2<f32>(x, y);
+}
+
 fn project_flat(lat: f32, lon: f32, proj_id: u32) -> vec2<f32> {
     switch proj_id {
         case 1u: { return project_equirectangular(lat, lon); }
         case 2u: { return project_robinson(lat, lon); }
         case 3u: { return project_mollweide(lat, lon); }
+        case 4u: { return project_equal_earth(lat, lon); }
+        case 5u: { return project_winkel_tripel(lat, lon); }
         default: { return project_mercator(lat, lon); }
     }
 }
@@ -150,6 +178,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.plate_meta = in.plate_meta;
     out.climate_meta = in.climate_meta;
     out.hydro_meta = in.hydro_meta;
+    out.geo_meta = in.geo_meta;
 
     let locked_flat = u.proj_params.x > 0.5;
     if (locked_flat) {
@@ -324,12 +353,19 @@ fn universal_coast_delta_m(
     return frac_wave * amp;
 }
 
+fn stretch_along(p: vec3<f32>, dir: vec3<f32>, squash: f32) -> vec3<f32> {
+    return p - dir * (dot(p, dir) * squash);
+}
+
 // Per-pixel Pleistocene glacial fjord carving & offshore skerry archipelagos on high-latitude
-// mountainous coasts (|lat| >= 48° — Norway, Patagonia, Alaska, Greenland, NZ South Island).
+// mountainous coasts (|lat| >= 48° — Sognefjord / Norway, Patagonia, Alaska, Greenland).
+// Uses slope-aligned anisotropic valley troughs + ±38° branching tributary arms (zero pretzel loops!)
+// and jagged rocky outer skerries strictly on the shallow offshore shelf.
 fn glacial_fjord_delta_m(
     n: vec3<f32>,
     abs_lat: f32,
     raw_elev: f32,
+    slope_en: vec2<f32>,
     slope_norm: f32,
     seed_off: vec3<f32>,
     fine_lod: f32,
@@ -338,34 +374,66 @@ fn glacial_fjord_delta_m(
     if (fjord_lat <= 0.001) {
         return 0.0;
     }
-    let coast_band = smoothstep(-460.0, -85.0, raw_elev) * (1.0 - smoothstep(230.0, 660.0, raw_elev));
+    let coast_band = smoothstep(-440.0, -75.0, raw_elev) * (1.0 - smoothstep(260.0, 740.0, raw_elev));
     if (coast_band <= 0.001) {
         return 0.0;
     }
-    let region = smoothstep(-0.22, 0.44, sat_fbm3(n * 4.8 + seed_off));
-    let mountain_coast = 0.28 + 0.72 * smoothstep(0.06, 0.34, slope_norm);
+    let region = smoothstep(-0.20, 0.42, sat_fbm3(n * 4.8 + seed_off));
+    let mountain_coast = 0.30 + 0.70 * smoothstep(0.05, 0.32, slope_norm);
     let strength = fjord_lat * coast_band * region * mountain_coast;
     if (strength <= 0.002) {
         return 0.0;
     }
 
-    // Domain-warp sphere coords so fjord valleys wind & branch organically rather than straight gridlines.
-    let warp = vec3<f32>(
-        sat_noise3(n * 34.0 + seed_off),
-        sat_noise3(n * 34.0 + seed_off + vec3<f32>(11.3, 5.7, 2.9)),
-        sat_noise3(n * 34.0 + seed_off + vec3<f32>(4.1, 13.9, 8.3)),
+    // Build local tangent frame aligned to the terrain uphill/inland slope direction so fjords
+    // penetrate perpendicularly inland from the ocean instead of looping parallel to the shore.
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.98);
+    let east = normalize(cross(up_ref, n));
+    let north = normalize(cross(n, east));
+    let s_len = length(slope_en);
+    let s_dir = select(vec2<f32>(1.0, 0.0), slope_en / s_len, s_len > 1e-3);
+    let inland_dir = normalize(east * s_dir.x + north * s_dir.y);
+    let coast_dir = normalize(cross(n, inland_dir));
+
+    // Multi-scale rocky wall warp (crisp jagged bends, NOT smooth circular swirls).
+    let warp_macro = vec3<f32>(
+        sat_fbm3(n * 38.0 + seed_off),
+        sat_fbm3(n * 38.0 + seed_off + vec3<f32>(11.3, 5.7, 2.9)),
+        sat_fbm3(n * 38.0 + seed_off + vec3<f32>(4.1, 13.9, 8.3)),
     );
-    let q = n + warp * 0.011;
+    let warp_rock = vec3<f32>(
+        sat_noise3(n * 115.0 + seed_off * 1.4),
+        sat_noise3(n * 115.0 + seed_off * 1.4 + vec3<f32>(7.7, 3.1, 12.5)),
+        sat_noise3(n * 115.0 + seed_off * 1.4 + vec3<f32>(15.2, 9.4, 2.1)),
+    );
+    let q = n + warp_macro * 0.0068 + warp_rock * (0.0020 * fine_lod);
 
-    // Zero-set of 3D noise forms a natural web of narrow, sinuous, branching fjord channels!
-    let ch1 = 1.0 - smoothstep(0.0, 0.24, abs(sat_noise3(q * 58.0 + seed_off * 0.7)));
-    let ch2 = (1.0 - smoothstep(0.0, 0.22, abs(sat_noise3(q * 124.0 + seed_off * 1.3 + vec3<f32>(7.1, 2.3, 9.7)))))
-        * fine_lod;
-    let fjord_cut = max(ch1, ch2 * 0.72);
+    // 1. Primary glacial fjord troughs elongated 4.5x along `inland_dir` (negative valley floor,
+    //    never a closed zero-set ribbon, so fjords dead-end cleanly deep inside mountain valleys).
+    let q_main = stretch_along(q, inland_dir, 0.78);
+    let v_main = sat_fbm3(q_main * 52.0 + seed_off * 0.7);
+    let trough_main = smoothstep(0.05, -0.44, v_main);
 
-    // Offshore rocky skerry islands & coastal archipelagos hugging fjord mouths.
-    let skerry = smoothstep(0.16, 0.60, sat_fbm3(q * 92.0 + seed_off * 1.1));
-    return (skerry * 270.0 * (1.0 - fjord_cut * 0.85) - fjord_cut * 440.0) * strength;
+    // 2. Branching tributary side-fjords at +38° and -38° off the main inland axis.
+    let b1_dir = normalize(inland_dir * 0.788 + coast_dir * 0.616);
+    let b2_dir = normalize(inland_dir * 0.788 - coast_dir * 0.616);
+    let q_b1 = stretch_along(q, b1_dir, 0.75);
+    let q_b2 = stretch_along(q, b2_dir, 0.75);
+    let trough_b1 = smoothstep(-0.04, -0.48, sat_fbm3(q_b1 * 74.0 + seed_off * 1.1 + vec3<f32>(7.1, 2.3, 9.7)));
+    let trough_b2 = smoothstep(-0.04, -0.48, sat_fbm3(q_b2 * 74.0 + seed_off * 1.3 + vec3<f32>(14.3, 8.9, 3.1)));
+    let branch_trough = max(trough_b1, trough_b2) * (0.48 + 0.52 * fine_lod);
+
+    // Jagged rocky micro-coves along fjord walls.
+    let rock_jag = (sat_fbm3(q * 138.0 + seed_off * 1.6) * 0.58
+        + sat_noise3(q * 260.0 + seed_off * 2.2) * 0.42 * fine_lod);
+    let fjord_cut = clamp(trough_main + branch_trough * 0.65 + rock_jag * 0.14 * max(trough_main, branch_trough), 0.0, 1.25);
+
+    // 3. Jagged offshore skerry archipelago strictly on the outer shallow shelf (never inland strips).
+    let offshore_mask = smoothstep(-290.0, -30.0, raw_elev) * (1.0 - smoothstep(12.0, 95.0, raw_elev));
+    let skerry_n = sat_fbm3(q * 88.0 + seed_off * 1.2) + 0.40 * sat_noise3(q * 195.0 + seed_off * 1.9) * fine_lod;
+    let skerry = smoothstep(0.16, 0.52, skerry_n) * offshore_mask;
+
+    return (skerry * 255.0 * (1.0 - trough_main * 0.88) - fjord_cut * 490.0) * strength;
 }
 
 // Per-pixel organic shoreline perturbation for mesh highland lakes so 1-hex circles and
@@ -720,7 +788,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let seed_off = u.seed_params.xyz;
     let fine_lod = 0.45 + 0.55 * smoothstep(1.0, 3.5, u.camera_pos_zoom.w);
     let coast_delta = universal_coast_delta_m(n, raw_elev, slope_norm_base, seed_off, fine_lod);
-    let fjord_delta = glacial_fjord_delta_m(n, abs_lat, raw_elev, slope_norm_base, seed_off, fine_lod);
+    let fjord_delta = glacial_fjord_delta_m(n, abs_lat, raw_elev, in.slope_en, slope_norm_base, seed_off, fine_lod);
     let elev = raw_elev + coast_delta + fjord_delta;
 
     let mesh_lake_sdf = in.hydro_meta.x
@@ -740,12 +808,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Highland & glacial shield lakes share one continuous signed waterline field contoured at 0.0.
     let lake_depth = max(lake_sdf, 0.0);
     let lake_mask = smoothstep(0.0, lake_fw * 0.95, lake_sdf);
-    let lake_shore = select(
-        0.0,
-        (1.0 - smoothstep(lake_fw * 0.35, lake_fw * 1.75, lake_sdf))
-            * smoothstep(0.0, lake_fw * 0.45, lake_sdf),
-        lake_sdf > 0.0,
-    );
     let lock_mask = smoothstep(0.38, 0.65, in.hydro_meta.y);
 
     let paper_ink = srgb(0.094, 0.102, 0.110);
@@ -754,15 +816,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let ochre_color  = srgb(0.949, 0.757, 0.306);
     let ink_color = mix(paper_ink, dark_ink, dark_mode);
 
-    // Evaluate coastline mask & stroke strictly on the `elev > 0 m` side: a submerged continental
-    // shelf (`-4 m .. -40 m`) bordering deep ocean (`-3800 m`) has huge `fwidth(elev)`, which
-    // previously caused `abs(elev) < fwidth * 1.45` to draw false ghost outlines out in the ocean!
+    // Unified CSG signed water field (`water_sdf > 0` in ANY ocean, inland sea, highland lake,
+    // or glacial shield lake; `dry_sdf = -water_sdf > 0` on dry land). Computing the shoreline
+    // stroke ONCE from `dry_sdf == 0.0` guarantees ZERO overlapping double-outlines when lakes
+    // meet inland seas or coasts!
+    let dry_sdf = min(elev, -lake_sdf);
     let coast_fw = max(fwidth(elev), 1.0);
+    let dry_fw = max(fwidth(dry_sdf), 1.0);
     let land_mask = smoothstep(0.0, coast_fw * 0.95, elev);
     let coast_stroke = select(
         0.0,
         (1.0 - smoothstep(coast_fw * 0.35, coast_fw * 1.75, elev)) * smoothstep(0.0, coast_fw * 0.45, elev),
         elev > 0.0,
+    );
+    let unified_shore = select(
+        0.0,
+        (1.0 - smoothstep(dry_fw * 0.35, dry_fw * 1.75, dry_sdf)) * smoothstep(0.0, dry_fw * 0.45, dry_sdf),
+        dry_sdf > 0.0,
     );
 
     // ------------------------------------------------------------------------
@@ -775,23 +845,29 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // #f5f3ef cream land, rainfall/biome #d8ead2 soft green vegetation, alpine tint & crisp coast)
         let gm_ocean  = srgb(0.667, 0.827, 0.875); // #aad3df
         let gm_shelf  = srgb(0.715, 0.858, 0.898);
+        let gm_reef   = srgb(0.540, 0.845, 0.865);
         let gm_land   = srgb(0.961, 0.953, 0.937); // #f5f3ef
         let gm_veg    = srgb(0.847, 0.918, 0.824); // #d8ead2
+        let gm_wet    = srgb(0.760, 0.885, 0.825);
+        let gm_playa  = srgb(0.945, 0.935, 0.895);
         let gm_alpine = srgb(0.905, 0.890, 0.858);
         let gm_ice    = srgb(0.965, 0.978, 0.992);
 
-        let ocean_col = mix(gm_ocean, gm_shelf, smoothstep(-1400.0, -40.0, elev) * 0.55);
+        var ocean_col = mix(gm_ocean, gm_shelf, smoothstep(-1400.0, -40.0, elev) * 0.55);
+        ocean_col = mix(ocean_col, gm_reef, clamp(in.geo_meta.y, 0.0, 1.0) * (1.0 - land_mask) * 0.55);
         let veg_blend = smoothstep(300.0, 1450.0, rain_mm) * (1.0 - smoothstep(2400.0, 4200.0, elev));
         var land_col = mix(gm_land, gm_veg, veg_blend * 0.86);
+        land_col = mix(land_col, gm_wet, clamp(in.geo_meta.y, 0.0, 1.0) * 0.65);
+        land_col = mix(land_col, gm_playa, clamp(-in.geo_meta.x, 0.0, 1.0) * 0.82);
         land_col = mix(land_col, gm_alpine, smoothstep(2200.0, 4600.0, elev) * 0.65);
         if (biome_id == 15u) {
             land_col = mix(land_col, gm_ice, 0.85);
         }
         let land_hill = compute_hillshade(in.slope_en, 0.65);
         color = mix(ocean_col, land_col * land_hill, land_mask);
-        color = mix(color, gm_ocean, lake_mask * land_mask);
-        let shore_line = max(coast_stroke, lake_shore * land_mask);
-        color = mix(color, srgb(0.45, 0.62, 0.70), shore_line * 0.78);
+        let saline_lake_col = mix(gm_ocean, srgb(0.565, 0.815, 0.845), clamp(in.geo_meta.x, 0.0, 1.0));
+        color = mix(color, saline_lake_col, lake_mask * land_mask);
+        color = mix(color, srgb(0.45, 0.62, 0.70), unified_shore * 0.78);
     } else if (visual_mode == 1u) {
         // Mode 1: Topographic Atlas (with bathymetric depth shading & crisp shorelines on lakes!)
         let sea_col = topo_bathymetry(elev);
@@ -803,8 +879,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
         color = mix(sea_col * sea_hill, land_col * land_hill, land_mask);
         color = mix(color, lake_col * mix(1.0, sea_hill, 0.45), lake_mask * land_mask);
-        let shore_line = max(coast_stroke, lake_shore * land_mask);
-        color = mix(color, paper_ink, shore_line * 0.78);
+        color = mix(color, paper_ink, unified_shore * 0.78);
     } else if (visual_mode == 2u) {
         // Mode 2: Earth-like Satellite (continuous physical climate/relief + seamless 3D fBm detail)
         let sea_tex = sat_fbm3(n * 18.0);
@@ -818,11 +893,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         sat_ocean = mix(sat_ocean, sat_mid_o, smoothstep(-2900.0, -950.0, elev));
         sat_ocean = mix(sat_ocean, sat_shelf, smoothstep(-950.0, -190.0, elev));
         sat_ocean = mix(sat_ocean, sat_shoal, smoothstep(-200.0, -15.0, elev));
+        let reef_w = clamp(in.geo_meta.y, 0.0, 1.0) * (1.0 - land_mask);
+        sat_ocean = mix(sat_ocean, srgb(0.24, 0.78, 0.78), reef_w * 0.68);
         let sea_hill = compute_hillshade(in.slope_en, 0.55);
         sat_ocean = sat_ocean * mix(0.92, 1.07, (sea_hill - 0.68) / 0.52) * (0.97 + 0.05 * sea_tex);
 
         let slope_norm = length(in.slope_en) / 42000.0;
-        let sat_land = satellite_land_albedo(n, lat_deg, elev, temp_c, rain_mm, slope_norm, current_c);
+        var sat_land = satellite_land_albedo(n, lat_deg, elev, temp_c, rain_mm, slope_norm, current_c);
+        // Wetlands / alluvial deltas (lush dark marsh green) & arid alkali salt flats / playas.
+        sat_land = mix(sat_land, srgb(0.16, 0.34, 0.24), clamp(in.geo_meta.y, 0.0, 1.0) * 0.48);
+        sat_land = mix(sat_land, srgb(0.86, 0.84, 0.79), clamp(-in.geo_meta.x, 0.0, 1.0) * 0.78);
 
         // Add subtle procedural micro-relief normal perturbation on hills & mountains for crisp detail.
         let micro_amp = smoothstep(250.0, 2200.0, elev) * 5800.0;
@@ -833,11 +913,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let hill = compute_hillshade(in.slope_en + micro_slope, 1.38);
 
         color = mix(sat_ocean, sat_land * hill, land_mask);
-        let sat_lake = mix(
+        let sat_lake_base = mix(
             srgb(0.32, 0.63, 0.77),
             srgb(0.11, 0.28, 0.50),
             smoothstep(15.0, 680.0, lake_depth),
         );
+        let sat_lake = mix(sat_lake_base, srgb(0.24, 0.66, 0.68), clamp(in.geo_meta.x, 0.0, 1.0) * 0.55);
         color = mix(color, sat_lake, lake_mask * land_mask);
 
         let cam_dir = normalize(u.camera_pos_zoom.xyz);
@@ -876,8 +957,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let sea_col = srgb(0.722, 0.867, 0.949); // Crisp atlas ocean (#B8DDF2)
             color = mix(sea_col, k_col * mix(0.95, 1.03, hill - 0.68), land_mask);
             color = mix(color, sea_col, lake_mask * land_mask);
-            let shore_line = max(coast_stroke, lake_shore * land_mask);
-            color = mix(color, srgb(0.32, 0.46, 0.56), shore_line * 0.76);
+            color = mix(color, srgb(0.32, 0.46, 0.56), unified_shore * 0.76);
         } else if (sci_overlay == 5u) {
             // 5: Clean `earth.nullschool.net`-style Deep Royal Blue -> Teal -> Emerald -> Lime
             //    (orange appears ONLY inside extreme cyclone eyes `speed > 0.94`!)
@@ -900,7 +980,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             color = w_col * land_tint;
             // Crisp white coastline outlines matching `earth.nullschool.net`.
             color = mix(color, srgb(0.90, 0.95, 1.0), coast_stroke * 0.85);
-        } else {
+        } else if (sci_overlay == 6u) {
             // 6: Ocean Currents & Sea-Surface Thermal Anomaly
             //    Deep midnight-navy basin tinted cool cyan-blue for cold currents and warm
             //    amber-crimson for warm western boundary currents, with crisp dark slate land.
@@ -918,6 +998,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let land_col = srgb(0.145, 0.165, 0.200) * mix(0.82, 1.12, hill - 0.68);
             color = mix(sea_col, land_col, land_mask);
             color = mix(color, srgb(0.88, 0.94, 1.0), coast_stroke * 0.85);
+        } else {
+            // 7: Drainage Basins (Watersheds) & Continental Divides
+            let sea_col = srgb(0.755, 0.865, 0.930);
+            let bhue = clamp(in.geo_meta.z, 0.0, 1.0);
+            let basin_col = hsv_to_linear(bhue, 0.46, 0.86) * mix(0.88, 1.08, hill - 0.68);
+            color = mix(sea_col, basin_col, land_mask);
+            color = mix(color, srgb(0.26, 0.56, 0.78), lake_mask * land_mask);
+            let divide = smoothstep(0.35, 0.82, in.geo_meta.w) * land_mask;
+            color = mix(color, paper_ink, divide * 0.72);
+            color = mix(color, paper_ink, coast_stroke * 0.80);
         }
     }
 
@@ -967,9 +1057,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let equator = single_line_mask(lat_deg, 1.55);
         let prime_meridian = grid_line_mask(lon_deg, 360.0, 1.45) * fade_poles;
 
+        // Dashed Tropics (±23.44°) & Polar Circles (±66.56°) reference parallels.
+        let dash = step(0.42, fract(lon_deg / 6.0));
+        let tropics = single_line_mask(abs(lat_deg) - 23.436, 1.20) * dash;
+        let polar_circles = single_line_mask(abs(lat_deg) - 66.564, 1.20) * dash;
+
         let graticule_ink = select(paper_ink, dark_ink, visual_mode == 2u || dark_mode > 0.5);
         color = mix(color, graticule_ink, minor_grid * 0.11);
         color = mix(color, graticule_ink, major_grid * 0.20);
+        color = mix(color, ochre_color, tropics * 0.48);
+        color = mix(color, accent_color, polar_circles * 0.48);
         color = mix(color, accent_color, max(equator, prime_meridian) * 0.36);
     }
 

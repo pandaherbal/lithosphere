@@ -7,6 +7,7 @@ use crate::renderer::{
     GpuMeshPayload, GpuWorldMeshes, PlanetGpuResources, PlanetPaintCallback, PlanetUniforms,
 };
 use crate::tools::{CursorTelemetry, raycast_viewport};
+use crate::transect::TransectState;
 use crate::ui::{self, ThemePalette};
 use crate::wind::{OceanCurrentParticleSystem, WindParticleSystem};
 use crossbeam_channel::{Receiver, Sender};
@@ -14,11 +15,11 @@ use eframe::egui::{self, Color32, PointerButton, Pos2, Sense, Vec2};
 use glam::Vec3;
 use lithosphere_core::{
     ClimateConfig, DEFAULT_SUBDIVISION_LEVEL, DirtyStages, ExportVisualStyle, FlatProjection,
-    HydrologyConfig, LithoProjectFile, MAX_SUBDIVISION_LEVEL, PaintBrushTool, PoliticalEra,
-    ProjectPreferences, ProjectionExportConfig, TectonicConfig, WilsonStatus, World,
-    WorldStartMode, XyzTileExportConfig, export_heightmap_16bit_png_with_meridian,
-    export_projection_png, export_xyz_tiles, find_optimal_central_meridian, load_project_file,
-    save_project_file, wrap_longitude,
+    HydrologyConfig, LithoProjectFile, MAX_SUBDIVISION_LEVEL, OutlineExportLayers, PaintBrushTool,
+    PoliticalEra, ProjectPreferences, ProjectionExportConfig, TectonicConfig, WilsonStatus, World,
+    WorldStartMode, XyzTileExportConfig, export_geojson, export_heightmap_16bit_png_with_meridian,
+    export_projection_png, export_vector_svg, export_xyz_tiles, find_optimal_central_meridian,
+    load_project_file, save_project_file, wrap_longitude,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -230,10 +231,11 @@ pub enum ScientificOverlay {
     KoppenClimate,
     WindsAndCurrents,
     OceanCurrents,
+    Watersheds,
 }
 
 impl ScientificOverlay {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::TectonicPlates,
         Self::ElevationHeatmap,
         Self::Rainfall,
@@ -241,6 +243,7 @@ impl ScientificOverlay {
         Self::KoppenClimate,
         Self::WindsAndCurrents,
         Self::OceanCurrents,
+        Self::Watersheds,
     ];
 
     pub const fn short_label(self) -> &'static str {
@@ -252,6 +255,7 @@ impl ScientificOverlay {
             Self::KoppenClimate => "Biomes",
             Self::WindsAndCurrents => "Winds",
             Self::OceanCurrents => "Currents",
+            Self::Watersheds => "Basins",
         }
     }
 
@@ -264,6 +268,7 @@ impl ScientificOverlay {
             Self::KoppenClimate => "Koppen-Geiger Climate",
             Self::WindsAndCurrents => "Atmospheric Winds",
             Self::OceanCurrents => "Ocean Currents",
+            Self::Watersheds => "Drainage Basins & Divides",
         }
     }
 
@@ -276,6 +281,7 @@ impl ScientificOverlay {
             Self::KoppenClimate => 4,
             Self::WindsAndCurrents => 5,
             Self::OceanCurrents => 6,
+            Self::Watersheds => 7,
         }
     }
 
@@ -287,7 +293,8 @@ impl ScientificOverlay {
             3 => Self::Temperature,
             4 => Self::KoppenClimate,
             5 => Self::WindsAndCurrents,
-            _ => Self::OceanCurrents,
+            6 => Self::OceanCurrents,
+            _ => Self::Watersheds,
         }
     }
 }
@@ -343,6 +350,16 @@ enum WorkerRequest {
         path: PathBuf,
         config: ProjectionExportConfig,
         sea_level_offset_m: f32,
+    },
+    ExportVectorSvg {
+        path: PathBuf,
+        projection: FlatProjection,
+        central_meridian_rad: f32,
+        include_rivers: bool,
+        include_labels: bool,
+    },
+    ExportGeoJson {
+        path: PathBuf,
     },
     ExportHeightmap {
         path: PathBuf,
@@ -410,7 +427,7 @@ pub struct LithosphereApp {
     pub export_png_width: u32,
     pub export_outline_width: u32,
     pub export_outline_rivers: bool,
-    pub export_outline_fill_water: bool,
+    pub export_outline_layers: OutlineExportLayers,
     pub export_heightmap_width: u32,
     pub export_tile_max_zoom: u8,
     pub export_tile_size: u32,
@@ -436,6 +453,8 @@ pub struct LithosphereApp {
     pub moisture_setting: f32,
     pub erosion_setting: f32,
     pub sea_level_offset_m: f32,
+    pub max_lake_scale_setting: f32,
+    pub transect: TransectState,
 
     // Stage 3: World & Era state
     pub selected_era: PoliticalEra,
@@ -765,6 +784,64 @@ impl LithosphereApp {
                             }
                             repaint_ctx.request_repaint();
                         }
+                        WorkerRequest::ExportVectorSvg {
+                            path,
+                            projection,
+                            central_meridian_rad,
+                            include_rivers,
+                            include_labels,
+                        } => {
+                            let h = if projection == FlatProjection::WebMercator {
+                                2048
+                            } else {
+                                1024
+                            };
+                            match export_vector_svg(
+                                &worker_world,
+                                &path,
+                                projection,
+                                central_meridian_rad,
+                                2048,
+                                h,
+                                include_rivers,
+                                include_labels,
+                            ) {
+                                Ok(()) => {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "map.svg".to_string());
+                                    let _ = resp_tx.send(WorkerResponse::TaskCompleted(format!(
+                                        "Exported vector {name}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = resp_tx.send(WorkerResponse::TaskFailed(format!(
+                                        "SVG export failed: {e}"
+                                    )));
+                                }
+                            }
+                            repaint_ctx.request_repaint();
+                        }
+                        WorkerRequest::ExportGeoJson { path } => {
+                            match export_geojson(&worker_world, &path) {
+                                Ok(()) => {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "map.geojson".to_string());
+                                    let _ = resp_tx.send(WorkerResponse::TaskCompleted(format!(
+                                        "Exported GIS {name}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = resp_tx.send(WorkerResponse::TaskFailed(format!(
+                                        "GeoJSON export failed: {e}"
+                                    )));
+                                }
+                            }
+                            repaint_ctx.request_repaint();
+                        }
                         WorkerRequest::ExportHeightmap {
                             path,
                             width,
@@ -852,7 +929,7 @@ impl LithosphereApp {
             export_png_width: 2048,
             export_outline_width: 4096,
             export_outline_rivers: false,
-            export_outline_fill_water: false,
+            export_outline_layers: OutlineExportLayers::default(),
             export_heightmap_width: 2048,
             export_tile_max_zoom: 3,
             export_tile_size: 256,
@@ -873,6 +950,8 @@ impl LithosphereApp {
             moisture_setting: 1.0,
             erosion_setting: 0.45,
             sea_level_offset_m: 0.0,
+            max_lake_scale_setting: 1.0,
+            transect: TransectState::default(),
             selected_era: PoliticalEra::Uninhabited,
             max_countries: PoliticalEra::Uninhabited.default_max_countries(),
             bordergore: 0.2,
@@ -908,6 +987,7 @@ impl LithosphereApp {
         HydrologyConfig {
             erosion_strength: self.erosion_setting,
             sea_level_offset_m: self.sea_level_offset_m,
+            max_lake_scale: self.max_lake_scale_setting,
             ..Default::default()
         }
     }
@@ -1161,10 +1241,12 @@ impl LithosphereApp {
         let def_hydro = HydrologyConfig::default();
         let surface_changed = (self.moisture_setting - def_climate.moisture_multiplier).abs() > 1e-4
             || (self.erosion_setting - def_hydro.erosion_strength).abs() > 1e-4
-            || (self.sea_level_offset_m - def_hydro.sea_level_offset_m).abs() > 1e-3;
+            || (self.sea_level_offset_m - def_hydro.sea_level_offset_m).abs() > 1e-3
+            || (self.max_lake_scale_setting - def_hydro.max_lake_scale).abs() > 1e-3;
         self.moisture_setting = def_climate.moisture_multiplier;
         self.erosion_setting = def_hydro.erosion_strength;
         self.sea_level_offset_m = def_hydro.sea_level_offset_m;
+        self.max_lake_scale_setting = def_hydro.max_lake_scale;
         self.show_rivers = true;
         self.brush_radius_deg = 5.5;
         self.brush_strength = 0.55;
@@ -1312,13 +1394,11 @@ impl LithosphereApp {
             self.worker_status_label = format!("Exporting {width}x{height} outline...");
             let config = ProjectionExportConfig {
                 projection: self.flat_projection,
-                style: ExportVisualStyle::BlankOutline {
-                    fill_water_blue: self.export_outline_fill_water,
-                },
+                style: ExportVisualStyle::BlankOutline(self.export_outline_layers),
                 width,
                 height,
                 include_rivers: self.export_outline_rivers,
-                show_plate_boundaries: false,
+                show_plate_boundaries: self.export_outline_layers.plate_boundaries,
                 dark_background: false,
                 central_meridian_rad: self.flat_central_meridian_rad,
             };
@@ -1327,6 +1407,46 @@ impl LithosphereApp {
                 config,
                 sea_level_offset_m: self.sea_level_offset_m,
             });
+        }
+    }
+
+    /// Opens native save dialog and exports a layered vector SVG atlas.
+    pub fn export_vector_svg_dialog(&mut self) {
+        if self.worker_busy {
+            return;
+        }
+        let default_name = format!("lithosphere_{}_atlas.svg", self.world.seed);
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SVG Vector Atlas", &["svg"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            self.worker_busy = true;
+            self.worker_status_label = "Exporting SVG vector atlas...".to_string();
+            let _ = self.worker_tx.send(WorkerRequest::ExportVectorSvg {
+                path,
+                projection: self.flat_projection,
+                central_meridian_rad: self.flat_central_meridian_rad,
+                include_rivers: self.show_rivers,
+                include_labels: self.show_labels,
+            });
+        }
+    }
+
+    /// Opens native save dialog and exports an RFC 7946 GeoJSON GIS file.
+    pub fn export_geojson_dialog(&mut self) {
+        if self.worker_busy {
+            return;
+        }
+        let default_name = format!("lithosphere_{}_gis.geojson", self.world.seed);
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("GeoJSON GIS", &["geojson", "json"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            self.worker_busy = true;
+            self.worker_status_label = "Exporting GeoJSON GIS...".to_string();
+            let _ = self.worker_tx.send(WorkerRequest::ExportGeoJson { path });
         }
     }
 
@@ -1425,6 +1545,7 @@ impl LithosphereApp {
                     self.moisture_setting = self.world.climate_config.moisture_multiplier;
                     self.erosion_setting = self.world.hydrology_config.erosion_strength;
                     self.sea_level_offset_m = self.world.hydrology_config.sea_level_offset_m;
+                    self.max_lake_scale_setting = self.world.hydrology_config.max_lake_scale;
                     self.plate_count_setting = preferences.tectonic_config.plate_count;
                     self.continental_ratio_setting = preferences.tectonic_config.continental_ratio;
                     self.dt_myr_setting = preferences.tectonic_config.dt_myr;
@@ -1606,7 +1727,14 @@ impl eframe::App for LithosphereApp {
                     );
                 }
 
-                if !paint_active && response.double_clicked_by(PointerButton::Primary) {
+                if !paint_active
+                    && self.transect.active
+                    && response.clicked_by(PointerButton::Primary)
+                    && let Some(hit) = self.cursor_telemetry
+                {
+                    self.transect
+                        .handle_click(hit.surface_pos, &self.world, self.sea_level_offset_m);
+                } else if !paint_active && response.double_clicked_by(PointerButton::Primary) {
                     self.camera.reset_for_mode(self.view_mode);
                 }
 
@@ -1814,11 +1942,24 @@ impl eframe::App for LithosphereApp {
                         self.theme,
                     );
                 }
+
+                // Great-circle A -> B Cross-Section Transect overlay.
+                crate::transect::paint_transect_overlay(
+                    ui,
+                    viewport_rect,
+                    &self.transect,
+                    &self.camera,
+                    self.view_mode,
+                    self.flat_projection,
+                    self.gpu_central_meridian_rad,
+                    palette,
+                );
             });
 
-        // 4. Responsive Zero-Overlap Floating HUD.
+        // 4. Responsive Zero-Overlap Floating HUD + Transect Profile Panel.
         if viewport_rect.width() > 64.0 && viewport_rect.height() > 64.0 {
             ui::show_viewport_hud(&ctx, viewport_rect, self, palette);
+            crate::transect::show_transect_panel(&ctx, viewport_rect, &mut self.transect, palette);
         }
     }
 }

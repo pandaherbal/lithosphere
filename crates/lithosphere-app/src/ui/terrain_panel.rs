@@ -159,7 +159,22 @@ pub fn show_climate(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemeP
                 .fixed_decimals(0)
                 .suffix(" m"),
         );
-        if sea_resp.drag_stopped() {
+        if sea_resp.drag_stopped() || (sea_resp.changed() && !sea_resp.dragged()) {
+            app.rebuild_surface_climate_hydrology();
+        }
+
+        ui.add_space(4.0);
+        ui.label("Max Lake Size (Earth Scale)");
+        let lake_resp = ui
+            .add(
+                egui::Slider::new(&mut app.max_lake_scale_setting, 0.25..=2.0)
+                    .fixed_decimals(2)
+                    .suffix("x"),
+            )
+            .on_hover_text(
+                "1.00x = Earth scale (Freshwater ≤ ~82k km² Lake Superior; Inland Sea ≤ ~371k km² Caspian)",
+            );
+        if lake_resp.drag_stopped() || (lake_resp.changed() && !lake_resp.dragged()) {
             app.rebuild_surface_climate_hydrology();
         }
 
@@ -191,6 +206,7 @@ pub fn show_climate(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemeP
                 ("Rainfall", ScientificOverlay::Rainfall),
                 ("Temp", ScientificOverlay::Temperature),
                 ("Winds", ScientificOverlay::WindsAndCurrents),
+                ("Basins", ScientificOverlay::Watersheds),
                 ("Elevation", ScientificOverlay::ElevationHeatmap),
             ] {
                 let active = app.visual_mode == VisualMode::Scientific
@@ -229,6 +245,13 @@ pub fn show_climate(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemeP
             .iter()
             .filter(|&&l| l)
             .count();
+        let playa_cells = app
+            .world
+            .hydrology
+            .lake_kind
+            .iter()
+            .filter(|&&k| k == lithosphere_core::LakeKind::Playa)
+            .count();
         let avg_rain = if app.world.physical.rainfall.is_empty() {
             0.0
         } else {
@@ -238,6 +261,9 @@ pub fn show_climate(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemeP
 
         metric_row(ui, palette, "Vector Rivers", &format!("{river_count}"));
         metric_row(ui, palette, "Inland Lake Cells", &format!("{lake_cells}"));
+        if playa_cells > 0 {
+            metric_row(ui, palette, "Salt Flat / Playa", &format!("{playa_cells}"));
+        }
         metric_row(ui, palette, "Mean Rainfall", &format!("{avg_rain:.0} mm/yr"));
     });
 }

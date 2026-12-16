@@ -15,8 +15,8 @@ use lithosphere_core::{
     CrustType, FlatProjection, PaintBrushTool, WilsonStatus, format_lat_lon,
 };
 
-/// Fixed width of the unified collapsible workspace sidebar.
-pub const INSPECTOR_WIDTH: f32 = 304.0;
+/// Default width of the unified collapsible, resizable workspace sidebar.
+pub const INSPECTOR_WIDTH: f32 = 312.0;
 
 /// Height of the compact top studio bar.
 pub const TOP_BAR_HEIGHT: f32 = 40.0;
@@ -411,10 +411,21 @@ pub fn show_top_bar(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemeP
                                 ui.checkbox(&mut app.show_plate_boundaries, "Plate Boundaries");
                                 ui.checkbox(&mut app.show_graticule, "Lat/Lon Grid");
                                 ui.checkbox(&mut app.show_layout_guides, "Layout Guides (+/-72 deg)");
+                                ui.separator();
+                                ui.checkbox(&mut app.transect.active, "Cross-Section Transect (A→B)");
                             },
                         );
                     } else {
                         // Inline single-click overlay chips (right-to-left order!)
+                        if toggle_chip(ui, palette, "Transect", app.transect.active)
+                            .on_hover_text("Plot great-circle Elevation & Climate Cross-Section (click A then B)")
+                            .clicked()
+                        {
+                            app.transect.active = !app.transect.active;
+                            if !app.transect.active {
+                                app.transect.clear();
+                            }
+                        }
                         if toggle_chip(ui, palette, "Guides", app.show_layout_guides)
                             .on_hover_text("Toggle drafting dot grid & +/-72 deg polar lines")
                             .clicked()
@@ -493,16 +504,21 @@ pub fn show_inspector(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: Them
         .inner_margin(Margin::symmetric(10, 10));
 
     let panel_resp = egui::Panel::left("lithosphere_inspector")
-        .exact_size(INSPECTOR_WIDTH)
-        .resizable(false)
+        .default_size(INSPECTOR_WIDTH)
+        .min_size(276.0)
+        .max_size(480.0)
+        .resizable(true)
         .show_separator_line(false)
         .frame(inspector_frame)
         .show(ui, |ui| {
             let panel_rect = ui.max_rect();
 
-            // Labeled 4-tab workspace bar (Planet | Sculpt | Climate | Export) — zero mystery icons!
+            // Labeled workspace bar (Planet | Sculpt | Climate | Export) — adapts smoothly as sidebar resizes.
+            let tab_count = ActiveStage::ALL.len() as f32;
             let tab_gap = 4.0;
-            let tab_w = ((ui.available_width() - tab_gap * 3.0) / 4.0).floor();
+            let tab_w = ((ui.available_width() - tab_gap * (tab_count - 1.0)) / tab_count)
+                .floor()
+                .max(48.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = tab_gap;
                 for stage in ActiveStage::ALL {
@@ -800,27 +816,41 @@ pub fn show_viewport_hud(
                     let (coord_text, elev_text, biome_text) =
                         if let Some(hit) = app.cursor_telemetry {
                             let rel_elev = hit.elevation_m - app.sea_level_offset_m;
-                            let biome_str = if hit.is_lake && rel_elev <= 0.0 {
+                            let biome_str = if hit.is_lake {
                                 format!(
-                                    "Inland Sea · {:.0}m deep · {:.0} mm/yr",
-                                    hit.lake_depth_m, hit.rainfall_mm
-                                )
-                            } else if hit.is_lake {
-                                format!(
-                                    "Lake · {:.0}m deep · {:.0} mm/yr",
-                                    hit.lake_depth_m, hit.rainfall_mm
-                                )
-                            } else if rel_elev > 0.0 {
-                                format!(
-                                    "{} ({}) · {:.0} mm/yr",
-                                    hit.biome.code(),
-                                    hit.biome.name(),
+                                    "{} · {:.0}m deep · {:.0} mm/yr",
+                                    hit.lake_kind.label(),
+                                    hit.lake_depth_m,
                                     hit.rainfall_mm
                                 )
+                            } else if hit.lake_kind == lithosphere_core::LakeKind::Playa {
+                                format!(
+                                    "Salt Flat / Playa · {:.0} mm/yr · {}",
+                                    hit.rainfall_mm,
+                                    hit.lithology.label()
+                                )
+                            } else if rel_elev > 0.0 {
+                                let geo_tag = if hit.wetland_factor > 0.35 {
+                                    " · Wetland"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "{} ({}){} · {:.0} mm/yr · {}",
+                                    hit.biome.code(),
+                                    hit.biome.name(),
+                                    geo_tag,
+                                    hit.rainfall_mm,
+                                    hit.lithology.label()
+                                )
                             } else {
-                                let crust_tag = match hit.crust_type {
-                                    CrustType::Continental => "Shelf",
-                                    CrustType::Oceanic => "Ocean",
+                                let crust_tag = if hit.reef_factor > 0.32 {
+                                    "Coral Reef"
+                                } else {
+                                    match hit.crust_type {
+                                        CrustType::Continental => "Shelf",
+                                        CrustType::Oceanic => "Ocean",
+                                    }
                                 };
                                 format!(
                                     "{crust_tag} P{:02} · {:.0} Myr · {:.0} mm/yr",
@@ -854,6 +884,84 @@ pub fn show_viewport_hud(
         });
 
     // ------------------------------------------------------------------------
+    // Bottom-Left (above Telemetry): Latitude-Aware Cartographic Scale Bar
+    // ------------------------------------------------------------------------
+    let scale_top_y = {
+        let aspect = (viewport_rect.width() / viewport_rect.height()).max(0.1);
+        let center_lat = if app.view_mode == ViewMode::Flat {
+            if let Some(hit) = app.cursor_telemetry {
+                hit.lat_deg.to_radians()
+            } else {
+                0.0
+            }
+        } else {
+            app.camera.center_lat
+        };
+        let km_per_px = if app.view_mode == ViewMode::Flat {
+            let ext = app.camera.flat_half_extents(aspect, app.flat_projection);
+            let rad_per_px = (2.0 * ext.x) / viewport_rect.width().max(1.0);
+            rad_per_px * 6371.0 * center_lat.cos().abs().max(0.15)
+        } else {
+            let alt = (app.camera.distance() - 1.0).max(0.08);
+            let visible_rad = alt * 0.92;
+            (visible_rad * 6371.0) / viewport_rect.height().max(1.0)
+        };
+        let target_km = km_per_px * 110.0;
+        let nice_steps = [
+            10.0_f32, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 2500.0, 5000.0,
+        ];
+        let bar_km = nice_steps
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - target_km).abs().total_cmp(&(b - target_km).abs()))
+            .unwrap_or(500.0);
+        let bar_px = (bar_km / km_per_px.max(1e-4)).clamp(46.0, 160.0);
+        let scale_anchor = Pos2::new(
+            viewport_rect.left() + margin,
+            left_resp.response.rect.top() - 8.0,
+        );
+        let scale_resp = egui::Area::new(egui::Id::unique("hud_scale_bar"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(scale_anchor)
+            .show(ctx, |ui| {
+                hud_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(bar_px, 8.0),
+                            Sense::hover(),
+                        );
+                        let p = ui.painter();
+                        let seg_w = bar_rect.width() * 0.25;
+                        for s in 0..4 {
+                            let r = Rect::from_min_max(
+                                Pos2::new(bar_rect.left() + s as f32 * seg_w, bar_rect.top()),
+                                Pos2::new(bar_rect.left() + (s + 1) as f32 * seg_w, bar_rect.bottom()),
+                            );
+                            let fill = if s % 2 == 0 { palette.ink } else { palette.card };
+                            p.rect_filled(r, 0.0, fill);
+                        }
+                        p.rect_stroke(
+                            bar_rect,
+                            0.0,
+                            Stroke::new(1.0, palette.ink),
+                            egui::StrokeKind::Outside,
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{:.0} km", bar_km))
+                                .monospace()
+                                .size(10.0)
+                                .strong()
+                                .color(palette.ink),
+                        );
+                    });
+                });
+            });
+        scale_resp.response.rect.top() - 8.0
+    };
+
+    // ------------------------------------------------------------------------
     // Floating Britannica-Style Biome Legend (visible ONLY in `Data -> Biomes`)
     // ------------------------------------------------------------------------
     if app.visual_mode == VisualMode::Scientific
@@ -861,7 +969,7 @@ pub fn show_viewport_hud(
     {
         let legend_anchor = Pos2::new(
             viewport_rect.left() + margin,
-            left_resp.response.rect.top() - 8.0,
+            scale_top_y,
         );
         egui::Area::new(egui::Id::unique("hud_biome_legend"))
             .order(egui::Order::Middle)
@@ -1119,17 +1227,12 @@ pub fn show_viewport_hud(
     // ------------------------------------------------------------------------
     // Bottom-Center: Compact Tectonics Playback Bar
     // Visible in `Planet` tab OR whenever tectonics is actively playing.
-    // Auto-stacks cleanly above bottom HUD pills if horizontal clearance is tight.
+    // Stacking depends strictly on viewport width (never cursor telemetry text width)
+    // so hovering over different biomes never causes vertical jitter.
     // ------------------------------------------------------------------------
     if app.active_stage == ActiveStage::Planet || app.tectonics_playing {
-        let bottom_row_height = left_resp
-            .response
-            .rect
-            .height()
-            .max(right_resp.response.rect.height())
-            .max(38.0);
-        let free_gap = right_resp.response.rect.left() - left_resp.response.rect.right() - 24.0;
-        let must_stack = stack_tectonics_bar || free_gap < 340.0;
+        let bottom_row_height = right_resp.response.rect.height().max(40.0);
+        let must_stack = stack_tectonics_bar || viewport_rect.width() < 1240.0;
 
         let mut center_y = if must_stack {
             viewport_rect.bottom() - margin - bottom_row_height - 10.0

@@ -56,6 +56,12 @@ struct LineVertexInput {
     @location(4) params: vec4<f32>,
     // x = flux_a, y = flux_b, z = stream_order, w = branch_max_flux.
     @location(5) flow_meta: vec4<f32>,
+    // x = raw_elev_a, y = raw_elev_b, z = base_lake_sdf_a, w = base_lake_sdf_b.
+    @location(6) elev_lake_ab: vec4<f32>,
+    // x = slope_e_a, y = slope_n_a, z = slope_e_b, w = slope_n_b.
+    @location(7) slope_ab: vec4<f32>,
+    // x = rain_a, y = temp_a, z = rain_b, w = temp_b.
+    @location(8) climate_ab: vec4<f32>,
 };
 
 struct LineVertexOutput {
@@ -67,6 +73,10 @@ struct LineVertexOutput {
     // (flux_a, flux_b, stream_order, branch_max_flux).
     @location(2) flow_info: vec4<f32>,
     @location(3) ndotv: f32,
+    @location(4) sphere_pos: vec3<f32>,
+    @location(5) elev_lake_ab: vec4<f32>,
+    @location(6) slope_ab: vec4<f32>,
+    @location(7) climate_ab: vec4<f32>,
 };
 
 fn project_mercator(lat: f32, lon: f32) -> vec2<f32> {
@@ -110,11 +120,36 @@ fn project_mollweide(lat: f32, lon: f32) -> vec2<f32> {
     return vec2<f32>(lon * cos(theta), HALF_PI * sin(theta));
 }
 
+fn project_equal_earth(lat: f32, lon: f32) -> vec2<f32> {
+    let clamped_lat = clamp(lat, -HALF_PI, HALF_PI);
+    let theta = asin(clamp(0.8660254 * sin(clamped_lat), -1.0, 1.0));
+    let t2 = theta * theta;
+    let t6 = t2 * t2 * t2;
+    let t8 = t6 * t2;
+    let denom = 1.340264 + 3.0 * -0.081106 * t2 + 7.0 * 0.000893 * t6 + 9.0 * 0.003796 * t8;
+    let norm = 1.1607026;
+    let x = norm * (2.0 * 1.7320508 * lon * cos(theta)) / (3.0 * denom);
+    let y = norm * theta * (1.340264 - 0.081106 * t2 + 0.000893 * t6 + 0.003796 * t8);
+    return vec2<f32>(x, y);
+}
+
+fn project_winkel_tripel(lat: f32, lon: f32) -> vec2<f32> {
+    let clamped_lat = clamp(lat, -HALF_PI, HALF_PI);
+    let alpha = acos(clamp(cos(clamped_lat) * cos(0.5 * lon), -1.0, 1.0));
+    let sinc = select(sin(alpha) / alpha, 1.0, alpha < 1e-5);
+    let norm = 1.2220302;
+    let x = norm * 0.5 * (lon * (2.0 / PI) + (2.0 * cos(clamped_lat) * sin(0.5 * lon)) / sinc);
+    let y = norm * 0.5 * (clamped_lat + sin(clamped_lat) / sinc);
+    return vec2<f32>(x, y);
+}
+
 fn project_flat(lat: f32, lon: f32, proj_id: u32) -> vec2<f32> {
     switch proj_id {
         case 1u: { return project_equirectangular(lat, lon); }
         case 2u: { return project_robinson(lat, lon); }
         case 3u: { return project_mollweide(lat, lon); }
+        case 4u: { return project_equal_earth(lat, lon); }
+        case 5u: { return project_winkel_tripel(lat, lon); }
         default: { return project_mercator(lat, lon); }
     }
 }
@@ -178,6 +213,10 @@ fn vs_main(in: LineVertexInput) -> LineVertexOutput {
         out.seg_radii = vec3<f32>(1.0, 0.5, 0.5);
         out.flow_info = vec4<f32>(0.0, 0.0, 1.0, 0.0);
         out.ndotv = -1.0;
+        out.sphere_pos = vec3<f32>(0.0, 1.0, 0.0);
+        out.elev_lake_ab = vec4<f32>(-1000.0, -1000.0, 0.0, 0.0);
+        out.slope_ab = vec4<f32>(0.0);
+        out.climate_ab = vec4<f32>(0.0);
         return out;
     }
 
@@ -216,11 +255,174 @@ fn vs_main(in: LineVertexInput) -> LineVertexOutput {
     // Carry `(flux_a, flux_b, stream_order, branch_max_flux)` so major mainstems stay visible
     // as sleek hairlines even when zoomed out, while order-1 tributaries wait until zoomed in!
     out.flow_info = in.flow_meta;
+    out.sphere_pos = pos_cur;
+    out.elev_lake_ab = in.elev_lake_ab;
+    out.slope_ab = in.slope_ab;
+    out.climate_ab = in.climate_ab;
     return out;
 }
 
 fn srgb(r: f32, g: f32, b: f32) -> vec3<f32> {
     return pow(vec3<f32>(r, g, b), vec3<f32>(2.2));
+}
+
+// Exact coastline, fjord, and lake fractal parity helpers matching `planet.wgsl` bit-for-bit
+// so rivers clip pixel-perfectly against fractal bays, fjords, lakes, and live Sea Level Offset!
+fn river_hash3(p_in: vec3<f32>) -> f32 {
+    var p = fract(p_in * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+
+fn river_noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let n000 = river_hash3(i + vec3<f32>(0.0, 0.0, 0.0));
+    let n100 = river_hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = river_hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = river_hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = river_hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = river_hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = river_hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = river_hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z) * 2.0 - 1.0;
+}
+
+fn river_fbm3(p: vec3<f32>) -> f32 {
+    let a = river_noise3(p);
+    let b = river_noise3(p * 2.13 + vec3<f32>(7.1, 13.7, 5.3));
+    let c = river_noise3(p * 4.41 + vec3<f32>(19.3, 3.9, 11.7));
+    return a * 0.55 + b * 0.30 + c * 0.15;
+}
+
+fn river_stretch(p: vec3<f32>, dir: vec3<f32>, squash: f32) -> vec3<f32> {
+    return p - dir * (dot(p, dir) * squash);
+}
+
+fn river_eff_dry_sdf(
+    n: vec3<f32>,
+    raw_elev: f32,
+    base_lake_sdf: f32,
+    slope_en: vec2<f32>,
+    rain_mm: f32,
+    temp_c: f32,
+    seed_off: vec3<f32>,
+    fine_lod: f32,
+) -> f32 {
+    let slope_norm = length(slope_en) / 42000.0;
+    let abs_lat = abs(asin(clamp(n.y, -1.0, 1.0)) * (180.0 / PI));
+
+    // 1. Universal fractal coastline delta (mirrors `universal_coast_delta_m` in `planet.wgsl`)
+    var coast_delta = 0.0;
+    let c_band = smoothstep(-780.0, -90.0, raw_elev) * (1.0 - smoothstep(140.0, 780.0, raw_elev));
+    if (c_band > 0.001) {
+        let cw = vec3<f32>(
+            river_noise3(n * 22.0 + seed_off + vec3<f32>(2.7, 8.1, 4.3)),
+            river_noise3(n * 22.0 + seed_off + vec3<f32>(9.3, 1.7, 6.9)),
+            river_noise3(n * 22.0 + seed_off + vec3<f32>(5.1, 12.4, 1.9)),
+        );
+        let cq = n + cw * 0.015;
+        let f_macro = river_fbm3(cq * 36.0 + seed_off * 0.6);
+        let f_micro = river_fbm3(cq * 88.0 + seed_off * 1.2 + vec3<f32>(13.1, 4.7, 9.2)) * fine_lod;
+        coast_delta = (f_macro * 0.68 + f_micro * 0.32) * (135.0 + 380.0 * clamp(slope_norm, 0.0, 1.35)) * c_band;
+    }
+
+    // 2. Glacial fjord delta (mirrors `glacial_fjord_delta_m` in `planet.wgsl`)
+    var fjord_delta = 0.0;
+    let f_lat = smoothstep(48.0, 62.0, abs_lat);
+    let f_band = smoothstep(-440.0, -75.0, raw_elev) * (1.0 - smoothstep(260.0, 740.0, raw_elev));
+    if (f_lat > 0.001 && f_band > 0.001) {
+        let region = smoothstep(-0.20, 0.42, river_fbm3(n * 4.8 + seed_off));
+        let mountain_coast = 0.30 + 0.70 * smoothstep(0.05, 0.32, slope_norm);
+        let strength = f_lat * f_band * region * mountain_coast;
+        if (strength > 0.002) {
+            let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.98);
+            let east = normalize(cross(up_ref, n));
+            let north = normalize(cross(n, east));
+            let s_len = length(slope_en);
+            let s_dir = select(vec2<f32>(1.0, 0.0), slope_en / s_len, s_len > 1e-3);
+            let inland_dir = normalize(east * s_dir.x + north * s_dir.y);
+            let coast_dir = normalize(cross(n, inland_dir));
+            let wm = vec3<f32>(
+                river_fbm3(n * 38.0 + seed_off),
+                river_fbm3(n * 38.0 + seed_off + vec3<f32>(11.3, 5.7, 2.9)),
+                river_fbm3(n * 38.0 + seed_off + vec3<f32>(4.1, 13.9, 8.3)),
+            );
+            let wr = vec3<f32>(
+                river_noise3(n * 115.0 + seed_off * 1.4),
+                river_noise3(n * 115.0 + seed_off * 1.4 + vec3<f32>(7.7, 3.1, 12.5)),
+                river_noise3(n * 115.0 + seed_off * 1.4 + vec3<f32>(15.2, 9.4, 2.1)),
+            );
+            let q = n + wm * 0.0068 + wr * (0.0020 * fine_lod);
+            let t_main = smoothstep(0.05, -0.44, river_fbm3(river_stretch(q, inland_dir, 0.78) * 52.0 + seed_off * 0.7));
+            let b1_dir = normalize(inland_dir * 0.788 + coast_dir * 0.616);
+            let b2_dir = normalize(inland_dir * 0.788 - coast_dir * 0.616);
+            let t_b1 = smoothstep(-0.04, -0.48, river_fbm3(river_stretch(q, b1_dir, 0.75) * 74.0 + seed_off * 1.1 + vec3<f32>(7.1, 2.3, 9.7)));
+            let t_b2 = smoothstep(-0.04, -0.48, river_fbm3(river_stretch(q, b2_dir, 0.75) * 74.0 + seed_off * 1.3 + vec3<f32>(14.3, 8.9, 3.1)));
+            let branch = max(t_b1, t_b2) * (0.48 + 0.52 * fine_lod);
+            let rjag = river_fbm3(q * 138.0 + seed_off * 1.6) * 0.58 + river_noise3(q * 260.0 + seed_off * 2.2) * 0.42 * fine_lod;
+            let fcut = clamp(t_main + branch * 0.65 + rjag * 0.14 * max(t_main, branch), 0.0, 1.25);
+            let off_m = smoothstep(-290.0, -30.0, raw_elev) * (1.0 - smoothstep(12.0, 95.0, raw_elev));
+            let sk = smoothstep(0.16, 0.52, river_fbm3(q * 88.0 + seed_off * 1.2) + 0.40 * river_noise3(q * 195.0 + seed_off * 1.9) * fine_lod) * off_m;
+            fjord_delta = (sk * 255.0 * (1.0 - t_main * 0.88) - fcut * 490.0) * strength;
+        }
+    }
+
+    let eff_elev = raw_elev + coast_delta + fjord_delta;
+
+    // 3. Highland lake fractal shoreline delta
+    var mesh_lake_sdf = base_lake_sdf;
+    let l_band = 1.0 - smoothstep(45.0, 260.0, abs(base_lake_sdf));
+    if (l_band > 0.001) {
+        let lw = vec3<f32>(
+            river_noise3(n * 28.0 + seed_off + vec3<f32>(6.3, 1.9, 10.4)),
+            river_noise3(n * 28.0 + seed_off + vec3<f32>(12.1, 7.4, 3.2)),
+            river_noise3(n * 28.0 + seed_off + vec3<f32>(3.8, 14.5, 8.7)),
+        );
+        let lq = n + lw * 0.013;
+        let wave = river_fbm3(lq * 48.0 + seed_off * 0.85) * 0.68
+            + river_noise3(lq * 112.0 + seed_off * 1.4) * 0.32 * fine_lod;
+        mesh_lake_sdf += wave * 95.0 * l_band;
+    }
+
+    // 4. Procedural Finnish / Canadian Shield glacial-scour lakelands (exact parity with `planet.wgsl`)
+    var lakeland_sdf = -500.0;
+    let shield_lat = smoothstep(46.0, 56.0, abs_lat) * (1.0 - smoothstep(70.0, 77.0, abs_lat));
+    let shield_elev = smoothstep(22.0, 80.0, eff_elev) * (1.0 - smoothstep(320.0, 680.0, eff_elev));
+    let shield_flat = 1.0 - smoothstep(0.14, 0.34, slope_norm);
+    let shield_wet = smoothstep(260.0, 480.0, rain_mm) * smoothstep(-8.0, -1.0, temp_c);
+    let phys_ok = min(min(shield_lat, shield_elev), min(shield_flat, shield_wet));
+    if (phys_ok > 0.005) {
+        let reg_mask = smoothstep(-0.18, 0.26, river_fbm3(n * 6.2 + seed_off + vec3<f32>(21.7, 8.3, 14.9)));
+        let lake_zone = phys_ok * reg_mask;
+        if (lake_zone > 0.005) {
+            let sheared = vec3<f32>(
+                n.x * 1.75 + n.z * 0.55,
+                n.y * 1.15,
+                n.z * 0.78 - n.x * 0.55,
+            );
+            let lw2 = vec3<f32>(
+                river_noise3(n * 42.0 + seed_off + vec3<f32>(3.1, 9.7, 15.2)),
+                river_noise3(n * 42.0 + seed_off + vec3<f32>(14.3, 2.1, 7.8)),
+                river_noise3(n * 42.0 + seed_off + vec3<f32>(6.9, 17.4, 4.3)),
+            );
+            let ql = sheared + lw2 * 0.013;
+            let med_val = river_fbm3(ql * 36.0 + seed_off * 0.8);
+            let med_sdf = (med_val - mix(0.95, 0.41, lake_zone)) * 320.0;
+            let fine_val = river_noise3(ql * 84.0 + seed_off * 1.4) * 0.70
+                + river_noise3(ql * 168.0 + seed_off * 2.1) * 0.30 * fine_lod;
+            let fine_sdf = (fine_val - mix(0.95, 0.44, lake_zone)) * 240.0;
+            lakeland_sdf = max(med_sdf, fine_sdf);
+        }
+    }
+
+    let lake_sdf = max(mesh_lake_sdf, lakeland_sdf);
+    return min(eff_elev, -lake_sdf);
 }
 
 @fragment
@@ -233,6 +435,29 @@ fn fs_main(in: LineVertexOutput) -> @location(0) vec4<f32> {
     // Exact 2D screen-space capsule signed distance for seamless round joins & tapered strokes.
     let seg_len = max(in.seg_radii.x, 1e-4);
     let t = clamp(in.local_xy.x / seg_len, 0.0, 1.0);
+
+    // Clip river fragments strictly to dry land against exact fractal coastlines, fjords, lakes,
+    // AND live `u.visual_params.y` (Sea Level Offset) so rivers never extend into water!
+    let n = normalize(in.sphere_pos);
+    let raw_elev = mix(in.elev_lake_ab.x, in.elev_lake_ab.y, t) - u.visual_params.y;
+    let base_lake_sdf = mix(in.elev_lake_ab.z, in.elev_lake_ab.w, t);
+    let slope_en = mix(in.slope_ab.xy, in.slope_ab.zw, t);
+    let rain_mm = mix(in.climate_ab.x, in.climate_ab.z, t);
+    let temp_c = mix(in.climate_ab.y, in.climate_ab.w, t);
+    let fine_lod = 0.45 + 0.55 * smoothstep(1.0, 3.5, u.camera_pos_zoom.w);
+    let dry_sdf = river_eff_dry_sdf(
+        n,
+        raw_elev,
+        base_lake_sdf,
+        slope_en,
+        rain_mm,
+        temp_c,
+        u.seed_params.xyz,
+        fine_lod,
+    );
+    if (dry_sdf <= 1.5) {
+        discard;
+    }
     let closest = vec2<f32>(t * seg_len, 0.0);
     let dist_px = length(in.local_xy - closest);
     let radius_px = mix(in.seg_radii.y, in.seg_radii.z, t);

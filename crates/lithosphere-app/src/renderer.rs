@@ -10,7 +10,10 @@ use eframe::egui;
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
 use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
-use lithosphere_core::{SeamSplitMesh, World, river_segment_crosses_seam, wrap_longitude};
+use lithosphere_core::{
+    SeamSplitMesh, SphereTriSampler, World, river_segment_crosses_seam, vec3_to_lat_lon,
+    wrap_longitude,
+};
 use std::sync::Arc;
 
 /// Per-vertex data uploaded to the GPU for the antimeridian-split, pole-safe icosphere mesh.
@@ -31,6 +34,8 @@ pub struct PlanetVertex {
     pub climate_meta: [f32; 4],
     /// Hydrology & override data: `[is_lake, is_locked, wind_zonal, wind_meridional]`.
     pub hydro_meta: [f32; 4],
+    /// Geomorphology & watershed metadata: `[saline_or_playa, wetland_or_reef, basin_hue, is_divide]`.
+    pub geo_meta: [f32; 4],
 }
 
 impl PlanetVertex {
@@ -45,6 +50,7 @@ impl PlanetVertex {
             4 => Float32x2, // plate_meta
             5 => Float32x4, // climate_meta
             6 => Float32x4, // hydro_meta
+            7 => Float32x4, // geo_meta
         ],
     };
 
@@ -68,6 +74,7 @@ impl PlanetVertex {
                     v.current_anomaly_c,
                 ],
                 hydro_meta: [v.lake_depth_m, v.is_locked, v.wind_zonal, v.wind_meridional],
+                geo_meta: v.geo_meta,
             })
             .collect();
 
@@ -87,6 +94,12 @@ pub struct LineVertex {
     pub params: [f32; 4],
     /// `[flux_a, flux_b, stream_order, branch_max_flux]`.
     pub flow_meta: [f32; 4],
+    /// `[raw_elev_a, raw_elev_b, base_lake_sdf_a, base_lake_sdf_b]` for exact GPU shoreline & live sea-level clipping.
+    pub elev_lake_ab: [f32; 4],
+    /// `[slope_e_a, slope_n_a, slope_e_b, slope_n_b]` for exact fractal coast/fjord parity with `planet.wgsl`.
+    pub slope_ab: [f32; 4],
+    /// `[rain_a, temp_a, rain_b, temp_b]` for exact glacial shield lake clipping parity with `planet.wgsl`.
+    pub climate_ab: [f32; 4],
 }
 
 impl LineVertex {
@@ -100,6 +113,9 @@ impl LineVertex {
             3 => Float32x2, // lat_lon_b
             4 => Float32x4, // params
             5 => Float32x4, // flow_meta
+            6 => Float32x4, // elev_lake_ab
+            7 => Float32x4, // slope_ab
+            8 => Float32x4, // climate_ab
         ],
     };
 
@@ -108,6 +124,12 @@ impl LineVertex {
     pub fn build_river_mesh(world: &World, central_meridian_rad: f32) -> (Vec<Self>, Vec<u32>) {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
+        if world.hydrology.rivers.is_empty() {
+            return (vertices, indices);
+        }
+
+        let sampler = SphereTriSampler::new(world);
+        let mut hint = 0u32;
 
         // Refined cartographic hairline hierarchy: crisp ~0.18 px base radius on tributaries
         // scaling gently by `sqrt(flux)` up to ~0.95 px on giant continental trunks so rivers
@@ -129,50 +151,85 @@ impl LineVertex {
                     continue;
                 }
 
-                let radius_a = radius_from_flux(a.flux);
-                let radius_b = radius_from_flux(b.flux);
+                // Subdivide long river chords (~> 14 km) so per-segment barycentric elevation,
+                // slope, lake SDF, rainfall, and temperature never bridge across bays or fjords!
+                let seg_dist = a.pos.distance(b.pos);
+                let sub_steps = ((seg_dist / 0.0022).ceil() as usize).clamp(1, 8);
+                for step in 0..sub_steps {
+                    let t0 = step as f32 / sub_steps as f32;
+                    let t1 = (step + 1) as f32 / sub_steps as f32;
+                    let p0 = a.pos.lerp(b.pos, t0).normalize_or(a.pos);
+                    let p1 = a.pos.lerp(b.pos, t1).normalize_or(b.pos);
+                    let (lat0, lon0) = vec3_to_lat_lon(p0);
+                    let (lat1, lon1) = vec3_to_lat_lon(p1);
+                    let f0 = a.flux + (b.flux - a.flux) * t0;
+                    let f1 = a.flux + (b.flux - a.flux) * t1;
 
-                let base = vertices.len() as u32;
-                let pa = a.pos.to_array();
-                let pb = b.pos.to_array();
-                let lla = [a.lat_rad, wrap_longitude(a.lon_rad - central_meridian_rad)];
-                let llb = [b.lat_rad, wrap_longitude(b.lon_rad - central_meridian_rad)];
-                let flow_meta = [a.flux, b.flux, order, branch_max];
+                    let (elev_a, slope_a, lake_a, rain_a, temp_a) =
+                        sampler.sample_river_vertex_meta(p0, &mut hint);
+                    let (elev_b, slope_b, lake_b, rain_b, temp_b) =
+                        sampler.sample_river_vertex_meta(p1, &mut hint);
+                    let elev_lake_ab = [elev_a, elev_b, lake_a, lake_b];
+                    let slope_ab = [slope_a[0], slope_a[1], slope_b[0], slope_b[1]];
+                    let climate_ab = [rain_a, temp_a, rain_b, temp_b];
 
-                vertices.push(Self {
-                    pos_a: pa,
-                    pos_b: pb,
-                    lat_lon_a: lla,
-                    lat_lon_b: llb,
-                    params: [0.0, -1.0, radius_a, radius_b],
-                    flow_meta,
-                });
-                vertices.push(Self {
-                    pos_a: pa,
-                    pos_b: pb,
-                    lat_lon_a: lla,
-                    lat_lon_b: llb,
-                    params: [0.0, 1.0, radius_a, radius_b],
-                    flow_meta,
-                });
-                vertices.push(Self {
-                    pos_a: pa,
-                    pos_b: pb,
-                    lat_lon_a: lla,
-                    lat_lon_b: llb,
-                    params: [1.0, 1.0, radius_a, radius_b],
-                    flow_meta,
-                });
-                vertices.push(Self {
-                    pos_a: pa,
-                    pos_b: pb,
-                    lat_lon_a: lla,
-                    lat_lon_b: llb,
-                    params: [1.0, -1.0, radius_a, radius_b],
-                    flow_meta,
-                });
+                    let radius_a = radius_from_flux(f0);
+                    let radius_b = radius_from_flux(f1);
 
-                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                    let base = vertices.len() as u32;
+                    let pa = p0.to_array();
+                    let pb = p1.to_array();
+                    let lla = [lat0, wrap_longitude(lon0 - central_meridian_rad)];
+                    let llb = [lat1, wrap_longitude(lon1 - central_meridian_rad)];
+                    let flow_meta = [f0, f1, order, branch_max];
+
+                    vertices.push(Self {
+                        pos_a: pa,
+                        pos_b: pb,
+                        lat_lon_a: lla,
+                        lat_lon_b: llb,
+                        params: [0.0, -1.0, radius_a, radius_b],
+                        flow_meta,
+                        elev_lake_ab,
+                        slope_ab,
+                        climate_ab,
+                    });
+                    vertices.push(Self {
+                        pos_a: pa,
+                        pos_b: pb,
+                        lat_lon_a: lla,
+                        lat_lon_b: llb,
+                        params: [0.0, 1.0, radius_a, radius_b],
+                        flow_meta,
+                        elev_lake_ab,
+                        slope_ab,
+                        climate_ab,
+                    });
+                    vertices.push(Self {
+                        pos_a: pa,
+                        pos_b: pb,
+                        lat_lon_a: lla,
+                        lat_lon_b: llb,
+                        params: [1.0, 1.0, radius_a, radius_b],
+                        flow_meta,
+                        elev_lake_ab,
+                        slope_ab,
+                        climate_ab,
+                    });
+                    vertices.push(Self {
+                        pos_a: pa,
+                        pos_b: pb,
+                        lat_lon_a: lla,
+                        lat_lon_b: llb,
+                        params: [1.0, -1.0, radius_a, radius_b],
+                        flow_meta,
+                        elev_lake_ab,
+                        slope_ab,
+                        climate_ab,
+                    });
+
+                    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                }
             }
         }
 

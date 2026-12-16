@@ -101,11 +101,36 @@ fn project_mollweide(lat: f32, lon: f32) -> vec2<f32> {
     return vec2<f32>(lon * cos(theta), HALF_PI * sin(theta));
 }
 
+fn project_equal_earth(lat: f32, lon: f32) -> vec2<f32> {
+    let clamped_lat = clamp(lat, -HALF_PI, HALF_PI);
+    let theta = asin(clamp(0.8660254 * sin(clamped_lat), -1.0, 1.0));
+    let t2 = theta * theta;
+    let t6 = t2 * t2 * t2;
+    let t8 = t6 * t2;
+    let denom = 1.340264 + 3.0 * -0.081106 * t2 + 7.0 * 0.000893 * t6 + 9.0 * 0.003796 * t8;
+    let norm = 1.1607026;
+    let x = norm * (2.0 * 1.7320508 * lon * cos(theta)) / (3.0 * denom);
+    let y = norm * theta * (1.340264 - 0.081106 * t2 + 0.000893 * t6 + 0.003796 * t8);
+    return vec2<f32>(x, y);
+}
+
+fn project_winkel_tripel(lat: f32, lon: f32) -> vec2<f32> {
+    let clamped_lat = clamp(lat, -HALF_PI, HALF_PI);
+    let alpha = acos(clamp(cos(clamped_lat) * cos(0.5 * lon), -1.0, 1.0));
+    let sinc = select(sin(alpha) / alpha, 1.0, alpha < 1e-5);
+    let norm = 1.2220302;
+    let x = norm * 0.5 * (lon * (2.0 / PI) + (2.0 * cos(clamped_lat) * sin(0.5 * lon)) / sinc);
+    let y = norm * 0.5 * (clamped_lat + sin(clamped_lat) / sinc);
+    return vec2<f32>(x, y);
+}
+
 fn project_flat(lat: f32, lon: f32, proj_id: u32) -> vec2<f32> {
     switch proj_id {
         case 1u: { return project_equirectangular(lat, lon); }
         case 2u: { return project_robinson(lat, lon); }
         case 3u: { return project_mollweide(lat, lon); }
+        case 4u: { return project_equal_earth(lat, lon); }
+        case 5u: { return project_winkel_tripel(lat, lon); }
         default: { return project_mercator(lat, lon); }
     }
 }

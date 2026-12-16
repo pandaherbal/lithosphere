@@ -24,6 +24,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut app.label_visibility.volcanoes, "Volcanoes");
+                ui.checkbox(&mut app.label_visibility.mountain_ranges, "Mountains");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut app.label_visibility.deserts_and_plateaus, "Deserts");
+                ui.checkbox(&mut app.label_visibility.bays_and_straits, "Bays/Straits");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut app.label_visibility.islands_and_peninsulas, "Islands/Peninsulas");
             });
         });
     });
@@ -71,11 +79,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
 
     ui.add_space(8.0);
 
-    // Card 2b: Export Blank Outline (Plain White + Crisp Black Water/Land Outlines for Photoshop)
-    inspector_card(ui, palette, "Export Blank Outline (PNG)", |ui| {
+    // Card 2b: Export Layered Outline / Custom B&W or Blue-White PNG
+    inspector_card(ui, palette, "Layered Outline / Atlas (PNG)", |ui| {
         ui.label(
             egui::RichText::new(format!(
-                "Plain white + black outlines (coasts, inner seas & lakes) · {} · Sea {:+.0} m{}",
+                "B&W or Blue/White base + selectable layers · {} · Sea {:+.0} m{}",
                 app.flat_projection.short_label(),
                 app.sea_level_offset_m,
                 frame_suffix
@@ -95,20 +103,84 @@ pub fn show(ui: &mut egui::Ui, app: &mut LithosphereApp, palette: ThemePalette) 
             }
         });
         ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Elevation Overlay")
+                .size(10.0)
+                .color(palette.secondary_text),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::new(4.0, 4.0);
+            for mode in lithosphere_core::OutlineElevationMode::ALL {
+                if toggle_chip(
+                    ui,
+                    palette,
+                    mode.short_label(),
+                    app.export_outline_layers.elevation_mode == mode,
+                )
+                .clicked()
+                {
+                    app.export_outline_layers.elevation_mode = mode;
+                }
+            }
+        });
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.checkbox(&mut app.export_outline_fill_water, "Blue Water");
+            ui.checkbox(&mut app.export_outline_layers.fill_water_blue, "Blue Water");
+            ui.checkbox(&mut app.export_outline_layers.bathymetry_bands, "Bathymetry");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut app.export_outline_layers.coastlines, "Coastlines");
+            ui.checkbox(&mut app.export_outline_layers.lakes, "Lakes");
             ui.checkbox(&mut app.export_outline_rivers, "Rivers");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut app.export_outline_layers.watershed_divides, "Divides");
+            ui.checkbox(&mut app.export_outline_layers.plate_boundaries, "Plates");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut app.export_outline_layers.graticule, "Grid");
+            ui.checkbox(&mut app.export_outline_layers.volcanoes, "Volcanoes");
         });
         ui.add_space(4.0);
         ui.add_enabled_ui(!app.worker_busy, |ui| {
-            if ochre_action_button(ui, palette, "Export Outline")
+            if ochre_action_button(ui, palette, "Export Layered PNG")
                 .on_hover_text(
-                    "Export Photoshop-ready PNG with watertight black water/land outlines",
+                    "Export high-res B&W or Blue/White PNG with your chosen elevation and feature layers",
                 )
                 .clicked()
             {
                 app.export_blank_outline_dialog();
             }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Card 2c: Export Vector Atlas (SVG) & GIS (GeoJSON)
+    inspector_card(ui, palette, "Export Vector (SVG / GeoJSON)", |ui| {
+        ui.label(
+            egui::RichText::new(
+                "Layered SVG for Illustrator/Inkscape & WGS84 GeoJSON for QGIS/MapLibre",
+            )
+            .size(10.5)
+            .color(palette.secondary_text),
+        );
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!app.worker_busy, |ui| {
+            ui.horizontal(|ui| {
+                if ochre_action_button(ui, palette, "Export SVG")
+                    .on_hover_text("Export layered vector SVG (coastlines, lakes, rivers, labels)")
+                    .clicked()
+                {
+                    app.export_vector_svg_dialog();
+                }
+                if toggle_chip(ui, palette, "Export GeoJSON", false)
+                    .on_hover_text("Export RFC 7946 GeoJSON FeatureCollection for GIS")
+                    .clicked()
+                {
+                    app.export_geojson_dialog();
+                }
+            });
         });
     });
 

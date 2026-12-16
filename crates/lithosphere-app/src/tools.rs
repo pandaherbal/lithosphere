@@ -6,7 +6,8 @@ use crate::camera::GlobeCamera;
 use eframe::egui;
 use glam::{Vec2, Vec3, Vec4};
 use lithosphere_core::{
-    CrustType, FlatProjection, KoppenBiome, World, lat_lon_to_vec3, vec3_to_lat_lon_deg,
+    CrustType, FlatProjection, KoppenBiome, LakeKind, Lithology, World, lat_lon_to_vec3,
+    vec3_to_lat_lon_deg,
 };
 
 /// Result of picking the cursor against either the 3D globe or a 2D flat projection.
@@ -35,6 +36,14 @@ pub struct CursorTelemetry {
     pub is_lake: bool,
     /// Water depth in meters if `is_lake` is true.
     pub lake_depth_m: f32,
+    /// Physical lake/evaporite classification (`None`, `Freshwater`, `Saline`, `Playa`).
+    pub lake_kind: LakeKind,
+    /// Depositional wetland/delta intensity (`0..1`).
+    pub wetland_factor: f32,
+    /// Warm shallow coral reef intensity (`0..1`).
+    pub reef_factor: f32,
+    /// Broad surface geology / lithology.
+    pub lithology: Lithology,
     /// Tectonic plate ID owning this cell.
     pub plate_id: u16,
     /// Oceanic or continental crust at this cell.
@@ -91,6 +100,10 @@ pub fn raycast_viewport(
         biome: KoppenBiome::from_id(biome_id),
         is_lake: world.hydrology.is_lake.get(idx).copied().unwrap_or(false),
         lake_depth_m: world.hydrology.lake_depth_m.get(idx).copied().unwrap_or(0.0),
+        lake_kind: world.hydrology.lake_kind.get(idx).copied().unwrap_or_default(),
+        wetland_factor: world.hydrology.wetland_factor.get(idx).copied().unwrap_or(0.0),
+        reef_factor: world.hydrology.reef_factor.get(idx).copied().unwrap_or(0.0),
+        lithology: world.hydrology.lithology.get(idx).copied().unwrap_or_default(),
         plate_id: world.physical.plate_id.get(idx).copied().unwrap_or(0),
         crust_type: world
             .physical

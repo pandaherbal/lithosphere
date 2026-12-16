@@ -23,6 +23,10 @@ pub struct LabelVisibility {
     pub seas_and_lakes: bool,
     pub rivers: bool,
     pub volcanoes: bool,
+    pub mountain_ranges: bool,
+    pub deserts_and_plateaus: bool,
+    pub bays_and_straits: bool,
+    pub islands_and_peninsulas: bool,
     pub countries: bool,
     pub cities: bool,
 }
@@ -35,6 +39,10 @@ impl Default for LabelVisibility {
             seas_and_lakes: true,
             rivers: true,
             volcanoes: true,
+            mountain_ranges: true,
+            deserts_and_plateaus: true,
+            bays_and_straits: true,
+            islands_and_peninsulas: true,
             countries: true,
             cities: true,
         }
@@ -49,6 +57,10 @@ impl LabelVisibility {
             LabelCategory::SeaOrLake => self.seas_and_lakes,
             LabelCategory::River => self.rivers,
             LabelCategory::Volcano => self.volcanoes,
+            LabelCategory::MountainRange => self.mountain_ranges,
+            LabelCategory::DesertOrPlateau => self.deserts_and_plateaus,
+            LabelCategory::BayOrStrait => self.bays_and_straits,
+            LabelCategory::IslandOrPeninsula => self.islands_and_peninsulas,
             LabelCategory::Country => self.countries,
             LabelCategory::City => self.cities,
         }
@@ -378,6 +390,62 @@ fn style_for_label(
                 fill,
                 light_halo,
                 Vec2::new(8.0, 8.0),
+            )
+        }
+        LabelCategory::MountainRange => {
+            let fill = if visual_mode == VisualMode::Satellite {
+                Color32::from_rgba_unmultiplied(238, 232, 222, a)
+            } else {
+                Color32::from_rgba_unmultiplied(88, 66, 48, a)
+            };
+            (
+                wide_track(&lbl.text),
+                FontId::new(9.8, FontFamily::Proportional),
+                fill,
+                light_halo,
+                Vec2::new(10.0, 6.0),
+            )
+        }
+        LabelCategory::DesertOrPlateau => {
+            let fill = if visual_mode == VisualMode::Satellite {
+                Color32::from_rgba_unmultiplied(245, 228, 185, a)
+            } else {
+                Color32::from_rgba_unmultiplied(134, 92, 42, a)
+            };
+            (
+                lbl.text.clone(),
+                FontId::new(10.0, FontFamily::Proportional),
+                fill,
+                light_halo,
+                Vec2::new(10.0, 6.0),
+            )
+        }
+        LabelCategory::BayOrStrait => {
+            let fill = if visual_mode == VisualMode::Satellite {
+                Color32::from_rgba_unmultiplied(182, 220, 246, a)
+            } else {
+                Color32::from_rgba_unmultiplied(38, 92, 134, a)
+            };
+            (
+                lbl.text.clone(),
+                FontId::new(9.6, FontFamily::Proportional),
+                fill,
+                light_halo,
+                Vec2::new(7.0, 4.0),
+            )
+        }
+        LabelCategory::IslandOrPeninsula => {
+            let fill = if visual_mode == VisualMode::Satellite {
+                Color32::from_rgba_unmultiplied(232, 236, 240, a)
+            } else {
+                Color32::from_rgba_unmultiplied(54, 58, 62, a)
+            };
+            (
+                lbl.text.clone(),
+                FontId::new(9.6, FontFamily::Proportional),
+                fill,
+                light_halo,
+                Vec2::new(7.0, 4.0),
             )
         }
         LabelCategory::Country | LabelCategory::City => {

@@ -5,6 +5,7 @@ mod camera;
 mod labels;
 mod renderer;
 mod tools;
+mod transect;
 mod ui;
 mod wind;
 
