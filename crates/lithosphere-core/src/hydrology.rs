@@ -3,12 +3,16 @@
 //! vector river extraction (ARCHITECTURE.md §4.4).
 
 use crate::sphere::{NO_NEIGHBOR, vec3_to_lat_lon};
-use crate::world::PhysicalPlanet;
+use crate::world::{CrustType, PhysicalPlanet};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::f32::consts::PI;
+
+fn default_max_lake_scale() -> f32 {
+    1.0
+}
 
 /// Hydrology & erosion configuration parameters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -19,6 +23,11 @@ pub struct HydrologyConfig {
     pub sea_level_offset_m: f32,
     /// Minimum accumulated rainfall flux required to extract a visible river polyline.
     pub river_flux_threshold: f32,
+    /// Earth-scale lake area multiplier (`0.25 ..= 2.0`, default `1.0`).
+    /// At `1.0`: freshwater lakes cap at ~82,000 km² (Lake Superior) and endorheic inland seas
+    /// cap at ~371,000 km² (Caspian Sea).
+    #[serde(default = "default_max_lake_scale")]
+    pub max_lake_scale: f32,
 }
 
 impl Default for HydrologyConfig {
@@ -27,6 +36,58 @@ impl Default for HydrologyConfig {
             erosion_strength: 0.45,
             sea_level_offset_m: 0.0,
             river_flux_threshold: 6_400.0,
+            max_lake_scale: 1.0,
+        }
+    }
+}
+
+/// Physical classification of an inland water or evaporite basin cell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum LakeKind {
+    #[default]
+    None = 0,
+    /// Exorheic or humid highland freshwater lake (capped at Lake Superior scale).
+    Freshwater = 1,
+    /// Closed endorheic saline lake / inland sea (Caspian / Aral / Dead Sea scale).
+    Saline = 2,
+    /// Arid evaporite salt flat / dry alkali playa (Salar de Uyuni / Tarim Basin).
+    Playa = 3,
+}
+
+impl LakeKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Freshwater => "Freshwater Lake",
+            Self::Saline => "Saline Inland Sea",
+            Self::Playa => "Salt Flat / Playa",
+        }
+    }
+}
+
+/// Broad parent-rock / geomorphological lithology classification for each surface cell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Lithology {
+    #[default]
+    OceanicBasalt = 0,
+    VolcanicArc = 1,
+    OrogenicBelt = 2,
+    CratonicShield = 3,
+    SedimentaryBasin = 4,
+    AlluvialPlain = 5,
+}
+
+impl Lithology {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OceanicBasalt => "Oceanic Basalt",
+            Self::VolcanicArc => "Volcanic Basalt / Andesite",
+            Self::OrogenicBelt => "Metamorphic Orogen",
+            Self::CratonicShield => "Cratonic Shield",
+            Self::SedimentaryBasin => "Sedimentary Basin",
+            Self::AlluvialPlain => "Alluvial Silt",
         }
     }
 }
@@ -69,7 +130,7 @@ pub struct RiverPolyline {
 pub struct HydrologyData {
     /// Additive hydraulic + thermal erosion delta applied non-destructively (meters).
     pub erosion_deltas: Vec<f32>,
-    /// Per-cell lake mask (`true` on freshwater lakes AND landlocked below-sea-level inland seas).
+    /// Per-cell lake mask (`true` on freshwater lakes AND saline endorheic lakes/seas).
     pub is_lake: Vec<bool>,
     /// Water depth in meters for lake / inland-sea cells (`0.0` on dry land and connected ocean).
     pub lake_depth_m: Vec<f32>,
@@ -81,6 +142,30 @@ pub struct HydrologyData {
     pub lake_shore_sdf: Vec<f32>,
     /// Extracted vector river polylines with slope-aware meandering & pinned confluences.
     pub rivers: Vec<RiverPolyline>,
+    /// Physical basin water type (`None`, `Freshwater`, `Saline`, `Playa`).
+    #[serde(default)]
+    pub lake_kind: Vec<LakeKind>,
+    /// Salinity / alkali crust intensity (`0.0` fresh, `0.25..1.0` saline lake or salt flat playa).
+    #[serde(default)]
+    pub lake_salinity: Vec<f32>,
+    /// Depositional alluvial plain & river-mouth delta intensity (`0.0..=1.0`).
+    #[serde(default)]
+    pub alluvial_factor: Vec<f32>,
+    /// Low-slope humid floodplain wetland / marsh intensity (`0.0..=1.0`).
+    #[serde(default)]
+    pub wetland_factor: Vec<f32>,
+    /// Warm shallow low-silt tropical coral reef / volcanic atoll shoal intensity (`0.0..=1.0`).
+    #[serde(default)]
+    pub reef_factor: Vec<f32>,
+    /// Broad parent-rock / surface geology classification per cell.
+    #[serde(default)]
+    pub lithology: Vec<Lithology>,
+    /// Deterministic major drainage basin ID (`0` on ocean, `1+` on dry land).
+    #[serde(default)]
+    pub basin_id: Vec<u32>,
+    /// True on dry land cells bordering a neighboring cell in a different major drainage basin.
+    #[serde(default)]
+    pub is_divide: Vec<bool>,
 }
 
 /// Min-heap entry for Priority-Flood depression filling (deterministic tie-breaking by `cell`).
@@ -165,9 +250,26 @@ pub fn run_hydrology_pass_1(
                 .distance(planet.positions[down as usize])
                 .max(1e-4);
             let slope = (drop / (dist * 6371.0)).clamp(0.0, 2.5); // km/km dimensionless slope
-            let incise = (step_k * flux[i].powf(0.45) * slope.powf(0.85) * 420.0)
+            let mut incise = (step_k * flux[i].powf(0.45) * slope.powf(0.85) * 420.0)
                 .min(drop * 0.42)
                 .min(380.0);
+
+            // Glacial geomorphology: high-latitude / cold alpine U-valley widening & coastal fjords.
+            let abs_lat_deg = planet.positions[i].y.clamp(-1.0, 1.0).asin().abs().to_degrees();
+            if abs_lat_deg > 54.0 && slope > 0.012 {
+                let lat_w = ((abs_lat_deg - 54.0) / 18.0).clamp(0.0, 1.0);
+                // Coastal fjord incision on steep high-latitude coasts bordering deep water.
+                let touches_sea = planet.neighbors[i]
+                    .iter()
+                    .any(|&nbr| nbr != NO_NEIGHBOR && planet.elevation[nbr as usize] <= sea_level);
+                if touches_sea && z < sea_level + 420.0 && flux[i] > 12.0 * cell_area_scale(planet.level)
+                {
+                    incise = (incise + 24.0 * strength * lat_w).min(240.0);
+                } else if z > sea_level + 1200.0 {
+                    // Alpine glacial valley widening & cirque deepening.
+                    incise = (incise * (1.0 + 0.28 * lat_w)).min(390.0);
+                }
+            }
             step_delta[i] -= incise;
         }
 
@@ -213,11 +315,16 @@ pub fn run_hydrology_pass_1(
 }
 
 /// Computes per-vertex inland lake evaporation weights (`0.0` on dry land/ocean, `0.16..1.0`
-/// on above-sea-level lakes scaled by connected basin area normalized to Level 6).
+/// on above-sea-level lakes scaled by connected basin area normalized to Level 6, capped at
+/// Earth-scale freshwater lake size).
 ///
 /// Called between Hydrology Pass 1 and Climate so large inland lakes generate realistic
-/// lake-effect rainfall and greener downwind shores.
-pub fn compute_inland_lake_weights(planet: &PhysicalPlanet, sea_level: f32) -> Vec<f32> {
+/// lake-effect rainfall and greener downwind shores without giant continent-sized moisture blobs.
+pub fn compute_inland_lake_weights(
+    planet: &PhysicalPlanet,
+    sea_level: f32,
+    max_lake_scale: f32,
+) -> Vec<f32> {
     let n = planet.positions.len();
     if n == 0 {
         return Vec::new();
@@ -231,6 +338,9 @@ pub fn compute_inland_lake_weights(planet: &PhysicalPlanet, sea_level: f32) -> V
     }
 
     let area_scale = cell_area_scale(planet.level);
+    let max_fresh_cells = ((6.6 * max_lake_scale.clamp(0.25, 2.0)) / area_scale)
+        .round()
+        .max(3.0) as usize;
     let mut weights = vec![0.0_f32; n];
     let mut visited = vec![false; n];
 
@@ -253,10 +363,15 @@ pub fn compute_inland_lake_weights(planet: &PhysicalPlanet, sea_level: f32) -> V
                 }
             }
         }
-        let l6_area = comp.len() as f32 * area_scale;
-        // Scale smoothly: small ponds (~1-2 L6 cells) get ~0.22, huge inland seas (>= 22 L6 cells) reach 1.0.
-        let w = (l6_area / 22.0).sqrt().clamp(0.16, 1.0);
-        for &ci in &comp {
+        let kept = if comp.len() > max_fresh_cells {
+            shrink_basin_to_core(&comp, &planet.elevation, &planet.neighbors, max_fresh_cells).0
+        } else {
+            comp
+        };
+        let l6_area = kept.len() as f32 * area_scale;
+        // Scale smoothly: small lakes (~1-2 L6 cells) get ~0.24, Lake Superior (~6.6 L6 cells) reaches ~0.78.
+        let w = (l6_area / 11.0).sqrt().clamp(0.16, 1.0);
+        for &ci in &kept {
             weights[ci] = w;
         }
     }
@@ -321,35 +436,150 @@ pub fn run_hydrology_pass_2(
     let flux = accumulate_flux(&filled_routing, &flow_dir, &effective_runoff, sea_level);
 
     // 4b. Classify connected global oceans vs. landlocked below-sea-level inland seas & highland
-    //     lakes using WHOLE-BASIN topography (never carving basins into 1-cell hex stick figures!).
+    //     lakes using WHOLE-BASIN topography, Earth-scale two-tier area caps, and arid PET water balance!
     let connected_ocean = find_connected_oceans(&planet.elevation, &planet.neighbors, sea_level);
+
+    let lake_scale = config.max_lake_scale.clamp(0.25, 2.0);
+    // Earth surface = 510M km²; at L6 (40,962 verts), 1 cell ≈ 12,452 km².
+    // Freshwater cap: ~82,000 km² (Lake Superior ≈ 6.6 L6 cells).
+    // Endorheic inland sea cap: ~371,000 km² (Caspian Sea ≈ 30.0 L6 cells).
+    let max_fresh_cells = ((6.6 * lake_scale) / area_scale).round().max(3.0) as usize;
+    let max_endorheic_cells = ((30.0 * lake_scale) / area_scale).round().max(10.0) as usize;
 
     let mut is_lake = vec![false; n];
     let mut lake_depth_m = vec![0.0_f32; n];
+    let mut lake_kind = vec![LakeKind::None; n];
+    let mut lake_salinity = vec![0.0_f32; n];
     let mut highland_candidate = vec![false; n];
+    let mut below_sea_candidate = vec![false; n];
 
     for i in 0..n {
         if planet.elevation[i] <= sea_level {
             if !connected_ocean[i] {
-                // Landlocked below-sea-level basin (Caspian / Dead Sea style trapped sea -> inland sea).
-                is_lake[i] = true;
-                lake_depth_m[i] = (sea_level - planet.elevation[i]).max(20.0);
-                flow_dir[i] = NO_NEIGHBOR;
+                below_sea_candidate[i] = true;
             }
             continue;
         }
         // Candidate highland depression bowl right out to its natural 0 m shoreline (`depth > 0.5 m`),
-        // filtered per-basin below by depth & inflow so we never create a hard 30 m step cliff at the shore!
+        // filtered per-basin below by depth, inflow, Earth-scale cap, and PET water balance!
         if depth[i] > 0.5 {
             highland_candidate[i] = true;
         }
     }
 
-    // Group highland depression bowls into connected components and filter per-BASIN:
-    // require real basin depth (`max_depth >= 35 m`), inflow (`max_flux >= 1600`), and real 2D width.
+    // 4b-i. Process landlocked below-sea-level basins (Caspian / Dead Sea / Qattara / Turpan style)
+    //       with Caspian-scale upper cap & arid PET evaporation balance.
+    {
+        let mut visited = vec![false; n];
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if visited[start] || !below_sea_candidate[start] {
+                continue;
+            }
+            visited[start] = true;
+            let mut comp = Vec::new();
+            stack.push(start);
+            let mut temp_sum = 0.0_f32;
+            let mut rain_sum = 0.0_f32;
+            let mut inflow_flux = 0.0_f32;
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                temp_sum += planet.temperature[u];
+                rain_sum += planet.rainfall[u];
+                inflow_flux = inflow_flux.max(flux[u]);
+                for &nbr in &planet.neighbors[u] {
+                    if nbr != NO_NEIGHBOR {
+                        let ni = nbr as usize;
+                        if !visited[ni] && below_sea_candidate[ni] {
+                            visited[ni] = true;
+                            stack.push(ni);
+                        } else if planet.elevation[ni] > sea_level {
+                            // Perimeter river inflow feeding this below-sea-level trough.
+                            inflow_flux = inflow_flux.max(flux[ni]);
+                        }
+                    }
+                }
+            }
+
+            let cnt_f = comp.len().max(1) as f32;
+            let avg_temp = temp_sum / cnt_f;
+            let avg_rain = rain_sum / cnt_f;
+            let l6_area = cnt_f * area_scale;
+            let pet_mm = (260.0 + 52.0 * (avg_temp + 4.0).max(0.0)).clamp(180.0, 2200.0);
+            let evap_demand = (l6_area * pet_mm * 1.15).max(1.0);
+            let water_ratio = (inflow_flux / evap_demand).clamp(0.0, 4.0);
+
+            if avg_rain < 270.0 && water_ratio < 0.34 {
+                // Hyper-arid evaporite basin -> dry Salt Flat / Playa!
+                let playa_cap = max_fresh_cells.min(comp.len());
+                let (playa_core, _) =
+                    shrink_basin_to_core(&comp, &planet.elevation, &planet.neighbors, playa_cap);
+                let sal = (1.0 - water_ratio / 0.34).clamp(0.40, 1.0);
+                for &u in &playa_core {
+                    lake_kind[u] = LakeKind::Playa;
+                    lake_salinity[u] = sal;
+                }
+                // Lift dried below-sea-level basin floor gently above sea level so shaders/exports
+                // treat it as dry land rather than ocean water (respecting locked cells).
+                for &u in &comp {
+                    if !locked_cells.get(u).copied().unwrap_or(false) && planet.elevation[u] <= sea_level
+                    {
+                        let target_z = sea_level + 12.0;
+                        let applied = target_z - planet.elevation[u];
+                        planet.elevation[u] = target_z;
+                        if let Some(d) = erosion_deltas.get_mut(u) {
+                            *d += applied;
+                        }
+                    }
+                }
+            } else {
+                // Saline endorheic inland sea capped at Caspian Sea scale (further shrunk in arid zones).
+                let arid_shrink = if avg_rain < 450.0 {
+                    water_ratio.clamp(0.28, 1.0)
+                } else {
+                    1.0
+                };
+                let target_cap = ((max_endorheic_cells as f32) * arid_shrink)
+                    .round()
+                    .clamp(3.0, max_endorheic_cells as f32) as usize;
+                let (kept, _) = if comp.len() > target_cap {
+                    shrink_basin_to_core(&comp, &planet.elevation, &planet.neighbors, target_cap)
+                } else {
+                    (comp.clone(), sea_level)
+                };
+                let kept_set: HashSet<usize> = kept.iter().copied().collect();
+                let sal = (1.0 - water_ratio * 0.72).clamp(0.22, 0.95);
+                for &u in &kept {
+                    is_lake[u] = true;
+                    lake_depth_m[u] = (sea_level - planet.elevation[u]).max(20.0);
+                    lake_kind[u] = LakeKind::Saline;
+                    lake_salinity[u] = sal;
+                    flow_dir[u] = NO_NEIGHBOR;
+                }
+                // Any trimmed outer rim cells of an oversized below-sea basin become dry basin rim.
+                for &u in &comp {
+                    if !kept_set.contains(&u)
+                        && !locked_cells.get(u).copied().unwrap_or(false)
+                        && planet.elevation[u] <= sea_level
+                    {
+                        let target_z = sea_level + 14.0;
+                        let applied = target_z - planet.elevation[u];
+                        planet.elevation[u] = target_z;
+                        if let Some(d) = erosion_deltas.get_mut(u) {
+                            *d += applied;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4b-ii. Group highland depression bowls into connected components and filter per-BASIN:
+    //        require real basin depth, inflow, Earth-scale cap (~Lake Superior), and PET water balance.
     let area_mult = (1.0 / cell_area_scale(planet.level)).round() as usize;
     let min_highland_lake_cells = (3 * area_mult).min(36);
     let mut highland_lake = vec![false; n];
+    let mut highland_water_plane = vec![f32::NAN; n];
     {
         let mut visited = vec![false; n];
         let mut stack = Vec::new();
@@ -365,13 +595,17 @@ pub fn run_hydrology_pass_2(
             let mut abs_lat_sum = 0.0_f32;
             let mut elev_sum = 0.0_f32;
             let mut rain_sum = 0.0_f32;
+            let mut temp_sum = 0.0_f32;
+            let mut min_filled = f32::INFINITY;
             while let Some(u) = stack.pop() {
                 comp.push(u);
                 max_basin_flux = max_basin_flux.max(flux[u]);
                 max_basin_depth = max_basin_depth.max(depth[u]);
+                min_filled = min_filled.min(true_filled[u]);
                 abs_lat_sum += planet.positions[u].y.clamp(-1.0, 1.0).asin().abs().to_degrees();
                 elev_sum += planet.elevation[u] - sea_level;
                 rain_sum += planet.rainfall[u];
+                temp_sum += planet.temperature[u];
                 for &nbr in &planet.neighbors[u] {
                     if nbr != NO_NEIGHBOR {
                         let ni = nbr as usize;
@@ -386,6 +620,7 @@ pub fn run_hydrology_pass_2(
             let avg_abs_lat = abs_lat_sum / cnt_f;
             let avg_elev = elev_sum / cnt_f;
             let avg_rain = rain_sum / cnt_f;
+            let avg_temp = temp_sum / cnt_f;
             // High-latitude humid continental shields (Finland / Canadian Shield) retain denser
             // clusters of shallower glacial-scour lakes than warm temperate plains.
             let is_glacial_shield = (52.0..=73.0).contains(&avg_abs_lat)
@@ -398,11 +633,62 @@ pub fn run_hydrology_pass_2(
             };
             let req_depth = if is_glacial_shield { 18.0 } else { 35.0 };
             let req_flux = if is_glacial_shield { 750.0 } else { 1_600.0 };
-            if comp.len() >= req_cells && max_basin_depth >= req_depth && max_basin_flux >= req_flux
-            {
-                for &u in &comp {
-                    highland_lake[u] = true;
+            if comp.len() < req_cells || max_basin_depth < req_depth || max_basin_flux < req_flux {
+                continue;
+            }
+
+            // Arid endorheic PET water balance for highland bowls (e.g. Salar de Uyuni, Great Salt Lake).
+            let l6_area = cnt_f * area_scale;
+            let pet_mm = (260.0 + 52.0 * (avg_temp + 4.0).max(0.0)).clamp(180.0, 2200.0);
+            let evap_demand = (l6_area * pet_mm * 1.15).max(1.0);
+            let water_ratio = (max_basin_flux / evap_demand).clamp(0.0, 4.0);
+
+            if avg_rain < 260.0 && water_ratio < 0.32 {
+                // Dry highland alkali salt flat / playa (no standing water lake).
+                let playa_cap = max_fresh_cells.min(comp.len());
+                let (playa_core, _) =
+                    shrink_basin_to_core(&comp, &planet.elevation, &planet.neighbors, playa_cap);
+                let sal = (1.0 - water_ratio / 0.32).clamp(0.40, 1.0);
+                for &u in &playa_core {
+                    lake_kind[u] = LakeKind::Playa;
+                    lake_salinity[u] = sal;
                 }
+                continue;
+            }
+
+            let is_arid_saline = avg_rain < 420.0 && water_ratio < 0.85;
+            let target_cap = if is_arid_saline {
+                ((max_fresh_cells as f32) * water_ratio.clamp(0.35, 1.0))
+                    .round()
+                    .clamp(3.0, max_fresh_cells as f32) as usize
+            } else {
+                max_fresh_cells
+            };
+
+            let (kept, cap_plane) = if comp.len() > target_cap {
+                let (core, plane) =
+                    shrink_basin_to_core(&comp, &planet.elevation, &planet.neighbors, target_cap);
+                (core, plane.min(min_filled))
+            } else {
+                (comp, min_filled)
+            };
+
+            let kind = if is_arid_saline {
+                LakeKind::Saline
+            } else {
+                LakeKind::Freshwater
+            };
+            let sal = if is_arid_saline {
+                (1.0 - water_ratio * 0.85).clamp(0.25, 0.90)
+            } else {
+                0.0
+            };
+
+            for &u in &kept {
+                highland_lake[u] = true;
+                highland_water_plane[u] = cap_plane;
+                lake_kind[u] = kind;
+                lake_salinity[u] = sal;
             }
         }
 
@@ -490,7 +776,12 @@ pub fn run_hydrology_pass_2(
             stack.push(start);
             while let Some(u) = stack.pop() {
                 comp.push(u);
-                min_filled = min_filled.min(true_filled[u]);
+                let plane = if highland_water_plane[u].is_finite() {
+                    highland_water_plane[u]
+                } else {
+                    true_filled[u]
+                };
+                min_filled = min_filled.min(plane);
                 for &nbr in &planet.neighbors[u] {
                     if nbr != NO_NEIGHBOR {
                         let ni = nbr as usize;
@@ -594,10 +885,16 @@ pub fn run_hydrology_pass_2(
         if planet.elevation[i] > sea_level && lake_shore_sdf[i] > 0.0 {
             is_lake[i] = true;
             lake_depth_m[i] = lake_shore_sdf[i];
-            // Endorheic basin check: arid basins with modest inflow terminate inside the lake.
-            if planet.rainfall[i] < 240.0 && flux[i] < 3200.0 {
+            if lake_kind[i] == LakeKind::None {
+                lake_kind[i] = LakeKind::Freshwater;
+            }
+            // Endorheic basin check: arid or saline basins terminate inside the lake.
+            if lake_kind[i] == LakeKind::Saline || (planet.rainfall[i] < 240.0 && flux[i] < 3200.0) {
                 flow_dir[i] = NO_NEIGHBOR;
             }
+        } else if planet.elevation[i] > sea_level && lake_kind[i] != LakeKind::Playa {
+            lake_kind[i] = LakeKind::None;
+            lake_salinity[i] = 0.0;
         }
     }
 
@@ -657,6 +954,28 @@ pub fn run_hydrology_pass_2(
         }
     }
 
+    // 5b. Sediment Transport, Alluvial Plains, River Deltas & Wetlands
+    let (alluvial_factor, wetland_factor) = compute_alluvial_deltas_and_wetlands(
+        planet,
+        &flow_dir,
+        &flux,
+        &is_lake,
+        locked_cells,
+        &mut erosion_deltas,
+        sea_level,
+        config.erosion_strength,
+    );
+
+    // 5c. Warm Shallow Coral Reefs & Volcanic Atoll Shoals (suppressed near silty river mouths)
+    let reef_factor = compute_coral_reefs(planet, &flow_dir, &flux, &is_lake, sea_level);
+
+    // 5d. Major Drainage Basins (`basin_id`) & Continental Divides (`is_divide`)
+    let (basin_id, is_divide) =
+        compute_drainage_basins_and_divides(planet, &flow_dir, &flux, &is_lake, sea_level);
+
+    // 5e. Broad Parent-Rock / Surface Lithology Classification
+    let lithology = compute_lithology(planet, &alluvial_factor, sea_level);
+
     // Since `flux` is area-normalized (`1.0` at L6, `0.25` at L7), the physical discharge
     // threshold stays identical across subdivision levels!
     let threshold = config.river_flux_threshold;
@@ -683,7 +1002,392 @@ pub fn run_hydrology_pass_2(
         lake_depth_m,
         lake_shore_sdf,
         rivers,
+        lake_kind,
+        lake_salinity,
+        alluvial_factor,
+        wetland_factor,
+        reef_factor,
+        lithology,
+        basin_id,
+        is_divide,
     }
+}
+
+/// Shrinks an oversized lake depression component to a single connected core of at most `max_cells`
+/// by expanding outward from the deepest cell in ascending elevation order (min-elevation BFS).
+/// Returns `(kept_cells, cap_water_plane_elev)`.
+fn shrink_basin_to_core(
+    comp: &[usize],
+    elevation: &[f32],
+    neighbors: &[[u32; 6]],
+    max_cells: usize,
+) -> (Vec<usize>, f32) {
+    if comp.is_empty() || max_cells == 0 {
+        return (Vec::new(), 0.0);
+    }
+    if comp.len() <= max_cells {
+        let max_z = comp
+            .iter()
+            .map(|&u| elevation[u])
+            .fold(f32::NEG_INFINITY, f32::max);
+        return (comp.to_vec(), max_z + 1.0);
+    }
+
+    let in_comp: HashSet<usize> = comp.iter().copied().collect();
+    let deepest = *comp
+        .iter()
+        .min_by(|&&a, &&b| elevation[a].total_cmp(&elevation[b]).then_with(|| a.cmp(&b)))
+        .unwrap();
+
+    let mut heap = BinaryHeap::new();
+    let mut pushed: HashSet<usize> = HashSet::with_capacity(max_cells * 2);
+    heap.push(FloodEntry {
+        elev: elevation[deepest],
+        cell: deepest as u32,
+    });
+    pushed.insert(deepest);
+
+    let mut kept = Vec::with_capacity(max_cells);
+    let mut highest_kept_z = elevation[deepest];
+    while let Some(top) = heap.pop() {
+        let u = top.cell as usize;
+        kept.push(u);
+        highest_kept_z = highest_kept_z.max(top.elev);
+        if kept.len() >= max_cells {
+            break;
+        }
+        for &nbr in &neighbors[u] {
+            if nbr != NO_NEIGHBOR {
+                let ni = nbr as usize;
+                if in_comp.contains(&ni) && pushed.insert(ni) {
+                    heap.push(FloodEntry {
+                        elev: elevation[ni],
+                        cell: ni as u32,
+                    });
+                }
+            }
+        }
+    }
+
+    let next_rim_z = heap
+        .peek()
+        .map(|e| e.elev)
+        .unwrap_or(highest_kept_z + 2.0);
+    let cap_plane = 0.5 * (highest_kept_z + next_rim_z.max(highest_kept_z + 0.5));
+    (kept, cap_plane)
+}
+
+/// Computes sediment deposition, river-mouth deltas, alluvial floodplains, and humid lowland wetlands.
+#[allow(clippy::too_many_arguments)]
+fn compute_alluvial_deltas_and_wetlands(
+    planet: &mut PhysicalPlanet,
+    flow_dir: &[u32],
+    flux: &[f32],
+    is_lake: &[bool],
+    locked_cells: &[bool],
+    erosion_deltas: &mut [f32],
+    sea_level: f32,
+    erosion_strength: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = planet.positions.len();
+    let mut alluvial = vec![0.0_f32; n];
+    let mut wetland = vec![0.0_f32; n];
+    let strength = erosion_strength.clamp(0.0, 1.0);
+
+    for i in 0..n {
+        let z = planet.elevation[i];
+        if z <= sea_level || is_lake[i] {
+            continue;
+        }
+        let rel_z = z - sea_level;
+        let down = flow_dir[i];
+        let slope = if down != NO_NEIGHBOR {
+            let dz = (z - planet.elevation[down as usize]).max(0.0);
+            let dist = planet.positions[i]
+                .distance(planet.positions[down as usize])
+                .max(1e-4);
+            dz / (dist * 6371.0)
+        } else {
+            0.0
+        };
+
+        let flows_to_water = down != NO_NEIGHBOR
+            && (planet.elevation[down as usize] <= sea_level || is_lake[down as usize]);
+
+        // Depositional alluvial plain & river-mouth delta intensity.
+        if rel_z < 360.0 && flux[i] > 2_400.0 {
+            let flux_w = ((flux[i] - 2_400.0) / 28_000.0).clamp(0.0, 1.0).sqrt();
+            let flat_w = (1.0 - slope / 0.009).clamp(0.0, 1.0);
+            let low_w = (1.0 - rel_z / 360.0).clamp(0.0, 1.0);
+            let mouth_boost = if flows_to_water && flux[i] > 8_500.0 {
+                0.35
+            } else {
+                0.0
+            };
+            alluvial[i] = (flux_w * flat_w * (0.45 + 0.55 * low_w) + mouth_boost).clamp(0.0, 1.0);
+
+            // Gentle non-destructive delta / alluvial fan aggradation at major river mouths.
+            if flows_to_water
+                && flux[i] > 10_000.0
+                && strength > 0.05
+                && !locked_cells.get(i).copied().unwrap_or(false)
+            {
+                let deposit = (14.0 * strength * alluvial[i]).min(26.0);
+                planet.elevation[i] += deposit;
+                if let Some(d) = erosion_deltas.get_mut(i) {
+                    *d += deposit;
+                }
+            }
+        }
+
+        // Humid, flat, high-flux floodplain marshes & deltaic wetlands.
+        if rel_z < 240.0
+            && slope < 0.0065
+            && planet.rainfall[i] > 500.0
+            && planet.temperature[i] > 1.5
+            && (flux[i] > 2_600.0 || alluvial[i] > 0.25)
+        {
+            let rain_w = ((planet.rainfall[i] - 500.0) / 1100.0).clamp(0.0, 1.0);
+            let temp_w = ((planet.temperature[i] - 1.5) / 16.0).clamp(0.0, 1.0);
+            let flat_w = (1.0 - slope / 0.0065).clamp(0.0, 1.0);
+            let water_w = ((flux[i] / 14_000.0).clamp(0.0, 1.0).max(alluvial[i])).sqrt();
+            wetland[i] = (rain_w * (0.55 + 0.45 * temp_w) * flat_w * water_w).clamp(0.0, 1.0);
+        }
+    }
+
+    // Light 1-ring diffusion so deltas and alluvial floodplains spread across adjacent flat banks.
+    let raw_alluvial = alluvial.clone();
+    let raw_wetland = wetland.clone();
+    for i in 0..n {
+        if planet.elevation[i] <= sea_level || is_lake[i] {
+            continue;
+        }
+        let rel_z = planet.elevation[i] - sea_level;
+        if rel_z > 220.0 {
+            continue;
+        }
+        let mut max_a = raw_alluvial[i];
+        let mut max_w = raw_wetland[i];
+        for &nbr in &planet.neighbors[i] {
+            if nbr != NO_NEIGHBOR {
+                let ni = nbr as usize;
+                max_a = max_a.max(raw_alluvial[ni] * 0.58);
+                max_w = max_w.max(raw_wetland[ni] * 0.52);
+            }
+        }
+        alluvial[i] = max_a;
+        if planet.rainfall[i] > 480.0 && planet.temperature[i] > 1.0 {
+            wetland[i] = max_w;
+        }
+    }
+
+    (alluvial, wetland)
+}
+
+/// Computes warm, shallow, low-silt tropical coral reefs & volcanic atoll shoals.
+fn compute_coral_reefs(
+    planet: &PhysicalPlanet,
+    flow_dir: &[u32],
+    flux: &[f32],
+    is_lake: &[bool],
+    sea_level: f32,
+) -> Vec<f32> {
+    let n = planet.positions.len();
+    // Mark 2-hop silt zones around major river mouths (freshwater & sediment suppress coral).
+    let mut silty = vec![false; n];
+    for i in 0..n {
+        if planet.elevation[i] > sea_level && !is_lake[i] && flux[i] > 10_000.0 {
+            let down = flow_dir[i];
+            if down != NO_NEIGHBOR && planet.elevation[down as usize] <= sea_level {
+                let mouth = down as usize;
+                silty[mouth] = true;
+                for &n1 in &planet.neighbors[mouth] {
+                    if n1 != NO_NEIGHBOR {
+                        silty[n1 as usize] = true;
+                        for &n2 in &planet.neighbors[n1 as usize] {
+                            if n2 != NO_NEIGHBOR {
+                                silty[n2 as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut reef = vec![0.0_f32; n];
+    for i in 0..n {
+        let depth_m = sea_level - planet.elevation[i];
+        if depth_m <= 0.0 || depth_m > 220.0 || is_lake[i] || silty[i] {
+            continue;
+        }
+        let temp = planet.temperature[i];
+        let abs_lat = planet.positions[i].y.clamp(-1.0, 1.0).asin().abs().to_degrees();
+        if temp < 19.5 || abs_lat > 32.0 {
+            continue;
+        }
+        let temp_w = ((temp - 19.5) / 7.5).clamp(0.0, 1.0);
+        let depth_w = (1.0 - depth_m / 220.0).powf(0.85);
+        let lat_w = (1.0 - ((abs_lat - 20.0).max(0.0) / 12.0)).clamp(0.0, 1.0);
+        reef[i] = (temp_w * depth_w * lat_w).clamp(0.0, 1.0);
+    }
+    reef
+}
+
+/// Assigns deterministic major drainage basin IDs (`1+` on land, `0` on ocean) and marks
+/// continental divides (`is_divide`) where neighboring dry land cells drain to different basins.
+fn compute_drainage_basins_and_divides(
+    planet: &PhysicalPlanet,
+    flow_dir: &[u32],
+    flux: &[f32],
+    is_lake: &[bool],
+    sea_level: f32,
+) -> (Vec<u32>, Vec<bool>) {
+    let n = planet.positions.len();
+    let mut terminal = vec![NO_NEIGHBOR; n];
+
+    // Trace each land cell to its terminal sink (coastal mouth or endorheic core).
+    for i in 0..n {
+        if planet.elevation[i] <= sea_level && !is_lake[i] {
+            continue;
+        }
+        let mut cur = i;
+        for _ in 0..512 {
+            let next = flow_dir[cur];
+            if next == NO_NEIGHBOR {
+                break;
+            }
+            let ni = next as usize;
+            if planet.elevation[ni] <= sea_level && !is_lake[ni] {
+                break;
+            }
+            cur = ni;
+        }
+        terminal[i] = cur as u32;
+    }
+
+    // Count area per terminal sink; keep major basins distinct and merge tiny coastal slivers
+    // into their nearest neighbor's major basin for crisp, atlas-readable watersheds.
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for &t in &terminal {
+        if t != NO_NEIGHBOR {
+            *counts.entry(t).or_insert(0) += 1;
+        }
+    }
+
+    let area_scale = cell_area_scale(planet.level);
+    let min_major_cells = (14.0 / area_scale).round().max(8.0) as usize;
+    let mut major_id: HashMap<u32, u32> = HashMap::new();
+    let mut sorted_sinks: Vec<(u32, usize)> = counts
+        .into_iter()
+        .filter(|&(sink, cnt)| cnt >= min_major_cells || flux[sink as usize] >= 10_000.0)
+        .collect();
+    sorted_sinks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (rank, (sink, _)) in sorted_sinks.into_iter().enumerate() {
+        major_id.insert(sink, (rank as u32) + 1);
+    }
+
+    let mut basin_id = vec![0u32; n];
+    for i in 0..n {
+        let t = terminal[i];
+        if t != NO_NEIGHBOR {
+            if let Some(&id) = major_id.get(&t) {
+                basin_id[i] = id;
+            }
+        }
+    }
+
+    // Flood-assign remaining small coastal drainage slivers to adjacent major basins (6 passes),
+    // and assign any isolated islands their own deterministic basin ID.
+    for _pass in 0..8 {
+        let prev = basin_id.clone();
+        let mut changed = false;
+        for i in 0..n {
+            if prev[i] != 0 || (planet.elevation[i] <= sea_level && !is_lake[i]) {
+                continue;
+            }
+            for &nbr in &planet.neighbors[i] {
+                if nbr != NO_NEIGHBOR {
+                    let nb = prev[nbr as usize];
+                    if nb != 0 {
+                        basin_id[i] = nb;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut next_id = (major_id.len() as u32) + 1;
+    let mut fallback_map: HashMap<u32, u32> = HashMap::new();
+    for i in 0..n {
+        if basin_id[i] == 0 && (planet.elevation[i] > sea_level || is_lake[i]) {
+            let t = terminal[i];
+            let id = *fallback_map.entry(t).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            basin_id[i] = id;
+        }
+    }
+
+    let mut is_divide = vec![false; n];
+    for i in 0..n {
+        let b = basin_id[i];
+        if b == 0 || planet.elevation[i] <= sea_level || is_lake[i] {
+            continue;
+        }
+        for &nbr in &planet.neighbors[i] {
+            if nbr != NO_NEIGHBOR {
+                let ni = nbr as usize;
+                if basin_id[ni] != 0 && basin_id[ni] != b && planet.elevation[ni] > sea_level {
+                    is_divide[i] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    (basin_id, is_divide)
+}
+
+/// Classifies broad parent-rock / surface lithology per cell from crust type, age, orogeny, and alluvium.
+fn compute_lithology(
+    planet: &PhysicalPlanet,
+    alluvial_factor: &[f32],
+    sea_level: f32,
+) -> Vec<Lithology> {
+    let n = planet.positions.len();
+    let mut lith = vec![Lithology::OceanicBasalt; n];
+    for i in 0..n {
+        let z = planet.elevation[i];
+        if z <= sea_level {
+            lith[i] = if planet.crust_type[i] == CrustType::Continental {
+                Lithology::SedimentaryBasin
+            } else {
+                Lithology::OceanicBasalt
+            };
+            continue;
+        }
+        if alluvial_factor.get(i).copied().unwrap_or(0.0) > 0.35 {
+            lith[i] = Lithology::AlluvialPlain;
+        } else if planet.crust_type[i] == CrustType::Oceanic {
+            lith[i] = Lithology::VolcanicArc;
+        } else if z > sea_level + 1650.0 {
+            lith[i] = Lithology::OrogenicBelt;
+        } else if planet.crust_age[i] > 85.0 && z < sea_level + 950.0 {
+            lith[i] = Lithology::CratonicShield;
+        } else {
+            lith[i] = Lithology::SedimentaryBasin;
+        }
+    }
+    lith
 }
 
 /// Identifies true connected oceanic basins (`elevation <= sea_level`) via BFS connected components.
@@ -1903,5 +2607,68 @@ mod tests {
             lone_hex_lakes, 0,
             "Isolated 1-cell lakes render as geometric hexagons and should be pruned"
         );
+    }
+
+    #[test]
+    fn earth_scale_lake_cap_and_geomorphology_fields_are_valid() {
+        let world = World::new(2026_0202);
+        let n = world.physical.positions.len();
+        assert_eq!(world.hydrology.lake_kind.len(), n);
+        assert_eq!(world.hydrology.alluvial_factor.len(), n);
+        assert_eq!(world.hydrology.wetland_factor.len(), n);
+        assert_eq!(world.hydrology.reef_factor.len(), n);
+        assert_eq!(world.hydrology.lithology.len(), n);
+        assert_eq!(world.hydrology.basin_id.len(), n);
+        assert_eq!(world.hydrology.is_divide.len(), n);
+
+        // Verify connected lake components respect Earth-scale upper limits
+        // (<= ~30 L6 cells for endorheic inland seas + small SDF smoothing margin).
+        let mut visited = vec![false; n];
+        let mut max_lake_comp = 0usize;
+        for start in 0..n {
+            if visited[start] || !world.hydrology.is_lake[start] {
+                continue;
+            }
+            visited[start] = true;
+            let mut stack = vec![start];
+            let mut count = 0usize;
+            while let Some(u) = stack.pop() {
+                count += 1;
+                for &nbr in &world.physical.neighbors[u] {
+                    if nbr != NO_NEIGHBOR {
+                        let ni = nbr as usize;
+                        if !visited[ni] && world.hydrology.is_lake[ni] {
+                            visited[ni] = true;
+                            stack.push(ni);
+                        }
+                    }
+                }
+            }
+            max_lake_comp = max_lake_comp.max(count);
+        }
+        let max_lake_l6_equiv = max_lake_comp as f32 * cell_area_scale(world.physical.level);
+        assert!(
+            max_lake_l6_equiv <= 36.0,
+            "Expected Earth-scale lake cap (<= 36 L6-equiv cells), got {max_lake_l6_equiv:.1} L6-equiv ({max_lake_comp} raw cells at L{})",
+            world.physical.level
+        );
+
+        // Verify all dry land cells belong to a non-zero drainage basin and divides exist.
+        let mut land_with_basin = 0usize;
+        let mut divide_count = 0usize;
+        for i in 0..n {
+            assert!((0.0..=1.0).contains(&world.hydrology.alluvial_factor[i]));
+            assert!((0.0..=1.0).contains(&world.hydrology.wetland_factor[i]));
+            assert!((0.0..=1.0).contains(&world.hydrology.reef_factor[i]));
+            if world.physical.elevation[i] > 0.0 && !world.hydrology.is_lake[i] {
+                assert!(world.hydrology.basin_id[i] > 0);
+                land_with_basin += 1;
+                if world.hydrology.is_divide[i] {
+                    divide_count += 1;
+                }
+            }
+        }
+        assert!(land_with_basin > 1000);
+        assert!(divide_count > 100, "Expected continental divides between drainage basins");
     }
 }

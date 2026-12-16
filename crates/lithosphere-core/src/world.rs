@@ -196,8 +196,11 @@ impl World {
         );
 
         // Climate: wind-driven ocean currents, lake-effect evaporation, temperature, rainfall & biomes.
-        let lake_weights =
-            compute_inland_lake_weights(&self.physical, self.climate_config.sea_level_offset_m);
+        let lake_weights = compute_inland_lake_weights(
+            &self.physical,
+            self.climate_config.sea_level_offset_m,
+            self.hydrology_config.max_lake_scale,
+        );
         self.climate_diag =
             simulate_climate_with_lakes(&mut self.physical, self.climate_config, &lake_weights);
 

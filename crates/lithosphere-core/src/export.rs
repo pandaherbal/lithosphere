@@ -4,18 +4,94 @@
 
 use crate::hydrology::river_segment_crosses_seam;
 use crate::projection::{FlatProjection, wrap_longitude};
-use crate::sphere::{NO_NEIGHBOR, lat_lon_to_vec3};
+use crate::sphere::{NO_NEIGHBOR, lat_lon_to_vec3, vec3_to_lat_lon};
 use crate::tectonics::{MAX_ELEVATION_M, MIN_ELEVATION_M};
 use crate::world::World;
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tiny_skia::{IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+/// Optional land elevation rendering style inside the composable Black & White / Blue & White PNG exporter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OutlineElevationMode {
+    /// Pure flat white land (`#FFFFFF`).
+    #[default]
+    None,
+    /// Monochrome elevation ramp + subtle shaded relief.
+    GrayscaleRelief,
+    /// Soft cartographic hypsometric elevation tint over white land.
+    HypsometricTint,
+    /// Crisp topographic contour lines (`500 m` minor, `1500 m` index) on white land.
+    ContourLines,
+    /// Pure monochrome hillshade relief on white land.
+    Hillshade,
+}
+
+impl OutlineElevationMode {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::GrayscaleRelief,
+        Self::HypsometricTint,
+        Self::ContourLines,
+        Self::Hillshade,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "Flat",
+            Self::GrayscaleRelief => "Gray Relief",
+            Self::HypsometricTint => "Hypsometric",
+            Self::ContourLines => "Contours",
+            Self::Hillshade => "Hillshade",
+        }
+    }
+}
+
+/// Composable layer configuration for Black & White / Blue & White PNG atlas exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutlineExportLayers {
+    /// Fill ocean & lakes with flat cartographic light blue (`#C6E4F6`); false = pure white B&W.
+    pub fill_water_blue: bool,
+    /// Add stepped bathymetric depth bands in water.
+    pub bathymetry_bands: bool,
+    /// Optional elevation / relief / contour overlay on land.
+    pub elevation_mode: OutlineElevationMode,
+    /// Draw watertight `#000000` coastlines along every water/land boundary.
+    pub coastlines: bool,
+    /// Include inland lakes & saline seas.
+    pub lakes: bool,
+    /// Overlay continental watershed divide lines.
+    pub watershed_divides: bool,
+    /// Overlay tectonic plate boundary lines.
+    pub plate_boundaries: bool,
+    /// Overlay 15°/30° graticule with dashed Tropics & Polar Circles.
+    pub graticule: bool,
+    /// Draw crisp volcanic summit triangle markers.
+    pub volcanoes: bool,
+}
+
+impl Default for OutlineExportLayers {
+    fn default() -> Self {
+        Self {
+            fill_water_blue: true,
+            bathymetry_bands: false,
+            elevation_mode: OutlineElevationMode::None,
+            coastlines: true,
+            lakes: true,
+            watershed_divides: false,
+            plate_boundaries: false,
+            graticule: false,
+            volcanoes: false,
+        }
+    }
+}
 
 /// Visual rendering mode mirrored on CPU for pixel-accurate exports matching `planet.wgsl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,12 +99,20 @@ pub enum ExportVisualStyle {
     GoogleMaps,
     TopographicAtlas,
     Satellite,
-    /// Scientific data overlay (`0=Plates, 1=Elevation, 2=Rainfall, 3=Temp, 4=Köppen, 5=Winds, 6=Currents`).
+    /// Scientific data overlay (`0=Plates, 1=Elevation, 2=Rainfall, 3=Temp, 4=Köppen, 5=Winds, 6=Currents, 7=Watersheds`).
     Scientific(u8),
-    /// Plain pure-white canvas (`#FFFFFF`) with crisp watertight `#000000` black outlines
-    /// along every water/land boundary (oceans, inner seas, islands & lakes) for Photoshop/GIMP.
-    /// When `fill_water_blue` is true, water bodies fill with flat cartographic light blue (`#C6E4F6`).
-    BlankOutline { fill_water_blue: bool },
+    /// Composable Black & White or Blue & White PNG canvas with selectable layers
+    /// (elevation shading/contours/hillshade, bathymetry, coastlines, lakes, divides, plates, graticule, volcanoes).
+    BlankOutline(OutlineExportLayers),
+}
+
+impl ExportVisualStyle {
+    pub fn blank_outline(fill_water_blue: bool) -> Self {
+        Self::BlankOutline(OutlineExportLayers {
+            fill_water_blue,
+            ..Default::default()
+        })
+    }
 }
 
 /// Configuration for exporting a full-world 2D projected PNG map.
@@ -130,6 +214,8 @@ struct SurfaceSample {
     plate_boundary: f32,
     wind_zonal: f32,
     wind_meridional: f32,
+    basin_hue: f32,
+    is_divide: f32,
 }
 
 /// Precomputed acceleration structure for fast barycentric spherical sampling across `World`.
@@ -141,6 +227,8 @@ pub struct SphereTriSampler<'a> {
     plate_boundary: Vec<f32>,
     gpu_lake_depth: Vec<f32>,
     wind_en: Vec<[f32; 2]>,
+    basin_hue: Vec<f32>,
+    is_divide: Vec<f32>,
     sea_level: f32,
     seed_off: Vec3,
 }
@@ -230,6 +318,26 @@ impl<'a> SphereTriSampler<'a> {
             ((h >> 32) & 0xFFFF) as f32 * 0.001,
         );
 
+        let basin_hue: Vec<f32> = (0..n)
+            .map(|i| {
+                let bid = world.hydrology.basin_id.get(i).copied().unwrap_or(0);
+                if bid == 0 {
+                    -1.0
+                } else {
+                    ((bid as f32) * 0.618_034 + 0.13).fract()
+                }
+            })
+            .collect();
+        let is_divide: Vec<f32> = (0..n)
+            .map(|i| {
+                if world.hydrology.is_divide.get(i).copied().unwrap_or(false) {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
         Self {
             world,
             vertex_tris,
@@ -238,6 +346,8 @@ impl<'a> SphereTriSampler<'a> {
             plate_boundary,
             gpu_lake_depth,
             wind_en,
+            basin_hue,
+            is_divide,
             sea_level,
             seed_off,
         }
@@ -312,6 +422,30 @@ impl<'a> SphereTriSampler<'a> {
         (best, best, best, 1.0, 0.0, 0.0)
     }
 
+    /// Samples smooth barycentric raw terrain elevation (meters, before sea-level offset),
+    /// East/North slope gradients, base highland lake SDF, rainfall (mm/yr), and temperature (°C) at `dir`.
+    pub fn sample_river_vertex_meta(
+        &self,
+        dir: Vec3,
+        hint: &mut u32,
+    ) -> (f32, [f32; 2], f32, f32, f32) {
+        let (ia, ib, ic, w0, w1, w2) = self.barycentric_at(dir, hint);
+        let p = &self.world.physical;
+        let raw_elev = p.elevation[ia] * w0 + p.elevation[ib] * w1 + p.elevation[ic] * w2;
+        let slope_e = self.slope_en[ia][0] * w0
+            + self.slope_en[ib][0] * w1
+            + self.slope_en[ic][0] * w2;
+        let slope_n = self.slope_en[ia][1] * w0
+            + self.slope_en[ib][1] * w1
+            + self.slope_en[ic][1] * w2;
+        let base_lake_sdf = self.gpu_lake_depth[ia] * w0
+            + self.gpu_lake_depth[ib] * w1
+            + self.gpu_lake_depth[ic] * w2;
+        let rain_mm = p.rainfall[ia] * w0 + p.rainfall[ib] * w1 + p.rainfall[ic] * w2;
+        let temp_c = p.temperature[ia] * w0 + p.temperature[ib] * w1 + p.temperature[ic] * w2;
+        (raw_elev, [slope_e, slope_n], base_lake_sdf, rain_mm, temp_c)
+    }
+
     #[inline]
     fn sample_elevation(&self, dir: Vec3, hint: &mut u32) -> f32 {
         let (ia, ib, ic, w0, w1, w2) = self.barycentric_at(dir, hint);
@@ -346,10 +480,10 @@ impl<'a> SphereTriSampler<'a> {
         let slope_norm = (slope_e * slope_e + slope_n * slope_n).sqrt() / 42_000.0;
         let elev = raw_elev
             + universal_coast_delta_m(dir, raw_elev, slope_norm, self.seed_off)
-            + glacial_fjord_delta_m(dir, abs_lat, raw_elev, slope_norm, self.seed_off);
+            + glacial_fjord_delta_m(dir, abs_lat, raw_elev, [slope_e, slope_n], slope_norm, self.seed_off);
         let mesh_lake_sdf =
             base_lake_sdf + highland_lake_fractal_delta_m(dir, base_lake_sdf, self.seed_off);
-        let lake_depth = mesh_lake_sdf.max(glacial_lakeland_sdf_m(
+        let lakeland_sdf = glacial_lakeland_sdf_m(
             dir,
             abs_lat,
             elev,
@@ -357,7 +491,8 @@ impl<'a> SphereTriSampler<'a> {
             temp_c,
             slope_norm,
             self.seed_off,
-        ));
+        );
+        let lake_depth = mesh_lake_sdf.max(lakeland_sdf);
 
         SurfaceSample {
             elev,
@@ -380,6 +515,10 @@ impl<'a> SphereTriSampler<'a> {
             wind_meridional: self.wind_en[ia][1] * w0
                 + self.wind_en[ib][1] * w1
                 + self.wind_en[ic][1] * w2,
+            basin_hue: self.basin_hue[dom],
+            is_divide: self.is_divide[ia] * w0
+                + self.is_divide[ib] * w1
+                + self.is_divide[ic] * w2,
         }
     }
 }
@@ -429,15 +568,16 @@ pub fn export_projection_png(
     };
 
     let mut rgba = vec![0u8; w * h * 4];
-    if let ExportVisualStyle::BlankOutline { fill_water_blue } = cfg.style {
+    if let ExportVisualStyle::BlankOutline(layers) = cfg.style {
         // Compute exact binary water/land mask (sea-level & lake aware) so every coastline,
-        // island, inner sea, and lake gets a 100% watertight `#000000` outline on `#FFFFFF`
-        // (with optional flat cartographic light-blue `#C6E4F6` water fill).
+        // island, inner sea, and lake gets a 100% watertight `#000000` outline while supporting
+        // composable elevation/relief/contour, bathymetry, divide, plate, and graticule layers!
         let is_land_px: Vec<u8> = samples
             .par_iter()
             .map(|opt| match opt {
                 Some((s, _, _)) => {
-                    if s.elev > 0.0 && s.lake_depth <= 0.0 {
+                    let is_lake_px = layers.lakes && s.lake_depth > 0.0;
+                    if s.elev > 0.0 && !is_lake_px {
                         2 // dry land
                     } else {
                         1 // water (ocean, inner sea, or lake)
@@ -446,12 +586,6 @@ pub fn export_projection_png(
                 None => 0, // outside projection silhouette
             })
             .collect();
-
-        let water_rgba: [u8; 4] = if fill_water_blue {
-            [198, 228, 246, 255] // Flat light blue (#C6E4F6) for easy Magic Wand / Paint Bucket
-        } else {
-            [255, 255, 255, 255]
-        };
 
         let thick_2px = cfg.width >= 6144;
         rgba.par_chunks_mut(w * 4).enumerate().for_each(|(py, row)| {
@@ -463,32 +597,157 @@ pub fn export_projection_png(
                     out.copy_from_slice(&bg_rgba);
                     continue;
                 }
+                let Some((s, lat_rad, lon_rad)) = samples[idx] else {
+                    out.copy_from_slice(&bg_rgba);
+                    continue;
+                };
 
-                // A land pixel bordering any 4-connected water pixel forms a watertight 1px outline;
-                // at 8K (`>= 6144px`), also stroke the adjacent water pixel for a crisp 2px line.
+                // Watertight 1px/2px coastline & lake shoreline detection.
                 let mut is_edge = false;
-                let check_target = if me == 2 { 1u8 } else if thick_2px { 2u8 } else { 255u8 };
-                if check_target != 255 {
-                    let left = if px > 0 { is_land_px[idx - 1] } else { me };
-                    let right = if px + 1 < w { is_land_px[idx + 1] } else { me };
-                    let up = if py > 0 { is_land_px[idx - w] } else { me };
-                    let down = if py + 1 < h { is_land_px[idx + w] } else { me };
-                    if left == check_target
-                        || right == check_target
-                        || up == check_target
-                        || down == check_target
-                    {
-                        is_edge = true;
+                if layers.coastlines {
+                    let check_target = if me == 2 {
+                        1u8
+                    } else if thick_2px {
+                        2u8
+                    } else {
+                        255u8
+                    };
+                    if check_target != 255 {
+                        let left = if px > 0 { is_land_px[idx - 1] } else { me };
+                        let right = if px + 1 < w { is_land_px[idx + 1] } else { me };
+                        let up = if py > 0 { is_land_px[idx - w] } else { me };
+                        let down = if py + 1 < h { is_land_px[idx + w] } else { me };
+                        if left == check_target
+                            || right == check_target
+                            || up == check_target
+                            || down == check_target
+                        {
+                            is_edge = true;
+                        }
                     }
                 }
 
                 if is_edge {
                     out.copy_from_slice(&[0, 0, 0, 255]);
-                } else if me == 1 {
-                    out.copy_from_slice(&water_rgba);
-                } else {
-                    out.copy_from_slice(&[255, 255, 255, 255]);
+                    continue;
                 }
+
+                let mut rgb: [f32; 3] = if me == 1 {
+                    // Water pixel (Ocean or Lake)
+                    if layers.fill_water_blue {
+                        if layers.bathymetry_bands && s.elev <= 0.0 {
+                            if s.elev > -250.0 {
+                                [214.0, 237.0, 250.0]
+                            } else if s.elev > -2200.0 {
+                                [190.0, 224.0, 245.0]
+                            } else if s.elev > -4500.0 {
+                                [164.0, 208.0, 236.0]
+                            } else {
+                                [142.0, 192.0, 226.0]
+                            }
+                        } else {
+                            [198.0, 228.0, 246.0] // Flat #C6E4F6
+                        }
+                    } else if layers.bathymetry_bands && s.elev <= 0.0 {
+                        if s.elev > -250.0 {
+                            [250.0, 250.0, 250.0]
+                        } else if s.elev > -2200.0 {
+                            [240.0, 240.0, 240.0]
+                        } else {
+                            [228.0, 228.0, 228.0]
+                        }
+                    } else {
+                        [255.0, 255.0, 255.0]
+                    }
+                } else {
+                    // Dry land pixel with selectable Elevation / Relief / Contour layer
+                    match layers.elevation_mode {
+                        OutlineElevationMode::None => [255.0, 255.0, 255.0],
+                        OutlineElevationMode::GrayscaleRelief => {
+                            let e_norm = (s.elev / 5800.0).clamp(0.0, 1.0).powf(0.78);
+                            let hill = compute_hillshade(s.slope_e, s.slope_n, 0.95);
+                            let v = ((252.0 - e_norm * 118.0) * (0.86 + 0.16 * (hill - 0.68)))
+                                .clamp(96.0, 255.0);
+                            [v, v, v]
+                        }
+                        OutlineElevationMode::HypsometricTint => {
+                            let hyp = topo_hypsometry(s.elev);
+                            let hill = compute_hillshade(s.slope_e, s.slope_n, 0.85);
+                            let lin = Vec3::ONE.lerp(hyp * (0.88 + 0.14 * (hill - 0.68)), 0.72);
+                            [
+                                lin.x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0,
+                                lin.y.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0,
+                                lin.z.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0,
+                            ]
+                        }
+                        OutlineElevationMode::ContourLines => {
+                            let (elev_fw, _) =
+                                sample_fwidth(&samples, w, h, px, py, s.elev, s.lake_depth);
+                            let step_minor = 500.0_f32;
+                            let step_major = 1500.0_f32;
+                            let m_phase = (s.elev / step_minor).fract();
+                            let m_dist = m_phase.min(1.0 - m_phase) * step_minor;
+                            let j_phase = (s.elev / step_major).fract();
+                            let j_dist = j_phase.min(1.0 - j_phase) * step_major;
+                            let fw = elev_fw.max(14.0);
+                            let minor_hit = 1.0 - smoothstep(fw * 0.15, fw * 0.65, m_dist);
+                            let major_hit = 1.0 - smoothstep(fw * 0.22, fw * 0.85, j_dist);
+                            let shade = 255.0 - minor_hit * 115.0 - major_hit * 105.0;
+                            let v = shade.clamp(24.0, 255.0);
+                            [v, v, v]
+                        }
+                        OutlineElevationMode::Hillshade => {
+                            let hill = compute_hillshade(s.slope_e, s.slope_n, 1.35);
+                            let v = (248.0 * (0.76 + 0.28 * hill)).clamp(120.0, 255.0);
+                            [v, v, v]
+                        }
+                    }
+                };
+
+                // Optional Watershed Divides on dry land.
+                if layers.watershed_divides && me == 2 && s.is_divide > 0.45 {
+                    let a = smoothstep(0.42, 0.82, s.is_divide) * 0.68;
+                    rgb[0] = rgb[0] * (1.0 - a) + 48.0 * a;
+                    rgb[1] = rgb[1] * (1.0 - a) + 52.0 * a;
+                    rgb[2] = rgb[2] * (1.0 - a) + 58.0 * a;
+                }
+
+                // Optional Tectonic Plate Boundaries.
+                if layers.plate_boundaries && s.plate_boundary > 0.42 {
+                    let a = smoothstep(0.42, 0.86, s.plate_boundary) * 0.72;
+                    let col = if layers.fill_water_blue {
+                        [184.0, 74.0, 46.0]
+                    } else {
+                        [70.0, 70.0, 70.0]
+                    };
+                    rgb[0] = rgb[0] * (1.0 - a) + col[0] * a;
+                    rgb[1] = rgb[1] * (1.0 - a) + col[1] * a;
+                    rgb[2] = rgb[2] * (1.0 - a) + col[2] * a;
+                }
+
+                // Optional Graticule (15° grid + dashed Tropics/Polar Circles).
+                if layers.graticule {
+                    let lat_deg = lat_rad.to_degrees();
+                    let lon_deg = lon_rad.to_degrees();
+                    let d_lat = (lat_deg / 15.0).fract().abs();
+                    let d_lon = (lon_deg / 15.0).fract().abs();
+                    let tol = (180.0 / h as f32).max(0.18) / 15.0;
+                    let on_grid = d_lat.min(1.0 - d_lat) < tol || d_lon.min(1.0 - d_lon) < tol;
+                    let dash = (lon_deg / 6.0).rem_euclid(1.0) > 0.42;
+                    let on_tropic = dash && (lat_deg.abs() - 23.436).abs() < (180.0 / h as f32).max(0.22);
+                    let on_polar = dash && (lat_deg.abs() - 66.564).abs() < (180.0 / h as f32).max(0.22);
+                    if on_grid || on_tropic || on_polar {
+                        let a = if on_tropic || on_polar { 0.38 } else { 0.20 };
+                        rgb[0] = rgb[0] * (1.0 - a) + 40.0 * a;
+                        rgb[1] = rgb[1] * (1.0 - a) + 46.0 * a;
+                        rgb[2] = rgb[2] * (1.0 - a) + 56.0 * a;
+                    }
+                }
+
+                out[0] = rgb[0].round().clamp(0.0, 255.0) as u8;
+                out[1] = rgb[1].round().clamp(0.0, 255.0) as u8;
+                out[2] = rgb[2].round().clamp(0.0, 255.0) as u8;
+                out[3] = 255;
             }
         });
     } else {
@@ -530,6 +789,7 @@ pub fn export_projection_png(
         rasterize_rivers_on_pixmap(
             &mut pixmap,
             world,
+            &sampler,
             cfg.style,
             px_scale,
             1_400.0,
@@ -543,6 +803,45 @@ pub fn export_projection_png(
                 (sx, sy)
             },
         );
+    }
+
+    if let ExportVisualStyle::BlankOutline(layers) = cfg.style {
+        if layers.volcanoes && !world.tectonics.volcanoes.is_empty() {
+            let sea = world.hydrology_config.sea_level_offset_m;
+            let r = (cfg.width as f32 / 420.0).clamp(3.0, 12.0);
+            let mut fill_p = Paint::default();
+            fill_p.anti_alias = true;
+            if layers.fill_water_blue {
+                fill_p.set_color_rgba8(201, 59, 43, 245);
+            } else {
+                fill_p.set_color_rgba8(24, 26, 28, 245);
+            }
+            for v in &world.tectonics.volcanoes {
+                if v.peak_elevation_m <= sea + 120.0 {
+                    continue;
+                }
+                let (lat, lon) = vec3_to_lat_lon(v.pos);
+                let xy = cfg
+                    .projection
+                    .forward_centered(lat, lon, cfg.central_meridian_rad);
+                let sx = (xy.x / max_x * 0.5 + 0.5) * cfg.width as f32;
+                let sy = (0.5 - xy.y / max_y * 0.5) * cfg.height as f32;
+                let mut pb = PathBuilder::new();
+                pb.move_to(sx, sy - r * 1.15);
+                pb.line_to(sx - r, sy + r * 0.75);
+                pb.line_to(sx + r, sy + r * 0.75);
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    pixmap.fill_path(
+                        &path,
+                        &fill_p,
+                        tiny_skia::FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     write_rgba_png(path, cfg.width, cfg.height, pixmap.data())
@@ -729,6 +1028,7 @@ where
                 rasterize_rivers_on_pixmap(
                     &mut pixmap,
                     world,
+                    &sampler,
                     cfg.style,
                     px_scale,
                     min_flux,
@@ -759,9 +1059,11 @@ where
     Ok(total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_rivers_on_pixmap<P>(
     pixmap: &mut Pixmap,
     world: &World,
+    sampler: &SphereTriSampler<'_>,
     style: ExportVisualStyle,
     width_scale: f32,
     min_flux: f32,
@@ -781,8 +1083,8 @@ fn rasterize_rivers_on_pixmap<P>(
         ExportVisualStyle::TopographicAtlas => (51, 125, 194),
         ExportVisualStyle::Satellite => (36, 99, 158),
         ExportVisualStyle::Scientific(_) => (26, 77, 138),
-        ExportVisualStyle::BlankOutline { fill_water_blue } => {
-            if fill_water_blue {
+        ExportVisualStyle::BlankOutline(layers) => {
+            if layers.fill_water_blue {
                 (70, 145, 200)
             } else {
                 (24, 26, 28)
@@ -807,6 +1109,7 @@ fn rasterize_rivers_on_pixmap<P>(
         let mut pb = PathBuilder::new();
         let mut has_seg = false;
         let mut any_visible = false;
+        let mut hint = 0u32;
 
         for seg in river.points.windows(2) {
             let a = seg[0];
@@ -822,20 +1125,44 @@ fn rasterize_rivers_on_pixmap<P>(
                 any_visible = false;
                 continue;
             }
-            let (ax, ay) = project_px(a.lat_rad, a.lon_rad);
-            let (bx, by) = project_px(b.lat_rad, b.lon_rad);
+            // Subdivide segment into 3 steps and clip strictly to dry land (`elev > 0 && lake_depth <= 0`)
+            // so rivers terminate cleanly at exact fractal bays, fjords, and lakes!
+            let sub_steps = 3usize;
+            for step in 0..sub_steps {
+                let t0 = step as f32 / sub_steps as f32;
+                let t1 = (step + 1) as f32 / sub_steps as f32;
+                let p0 = a.pos.lerp(b.pos, t0).normalize_or(a.pos);
+                let p1 = a.pos.lerp(b.pos, t1).normalize_or(b.pos);
+                let pm = a.pos.lerp(b.pos, 0.5 * (t0 + t1)).normalize_or(p0);
+                let sm = sampler.sample(pm, &mut hint);
+                if sm.elev <= 0.5 || sm.lake_depth > 0.0 {
+                    if has_seg && any_visible {
+                        if let Some(path) = pb.finish() {
+                            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                        }
+                    }
+                    pb = PathBuilder::new();
+                    has_seg = false;
+                    any_visible = false;
+                    continue;
+                }
+                let (lat0, lon0) = vec3_to_lat_lon(p0);
+                let (lat1, lon1) = vec3_to_lat_lon(p1);
+                let (ax, ay) = project_px(lat0, lon0);
+                let (bx, by) = project_px(lat1, lon1);
 
-            let in_bounds = (ax >= -margin && ax <= w + margin && ay >= -margin && ay <= h + margin)
-                || (bx >= -margin && bx <= w + margin && by >= -margin && by <= h + margin);
-            if in_bounds {
-                any_visible = true;
-            }
+                let in_bounds = (ax >= -margin && ax <= w + margin && ay >= -margin && ay <= h + margin)
+                    || (bx >= -margin && bx <= w + margin && by >= -margin && by <= h + margin);
+                if in_bounds {
+                    any_visible = true;
+                }
 
-            if !has_seg {
-                pb.move_to(ax, ay);
-                has_seg = true;
+                if !has_seg {
+                    pb.move_to(ax, ay);
+                    has_seg = true;
+                }
+                pb.line_to(bx, by);
             }
-            pb.line_to(bx, by);
         }
 
         if has_seg && any_visible {
@@ -1010,10 +1337,16 @@ fn universal_coast_delta_m(n: Vec3, raw_elev: f32, slope_norm: f32, seed_off: Ve
     frac_wave * amp
 }
 
+#[inline]
+fn stretch_along(p: Vec3, dir: Vec3, squash: f32) -> Vec3 {
+    p - dir * (p.dot(dir) * squash)
+}
+
 fn glacial_fjord_delta_m(
     n: Vec3,
     abs_lat: f32,
     raw_elev: f32,
+    slope_en: [f32; 2],
     slope_norm: f32,
     seed_off: Vec3,
 ) -> f32 {
@@ -1021,33 +1354,70 @@ fn glacial_fjord_delta_m(
     if fjord_lat <= 0.001 {
         return 0.0;
     }
-    let coast_band = smoothstep(-460.0, -85.0, raw_elev) * (1.0 - smoothstep(230.0, 660.0, raw_elev));
+    let coast_band = smoothstep(-440.0, -75.0, raw_elev) * (1.0 - smoothstep(260.0, 740.0, raw_elev));
     if coast_band <= 0.001 {
         return 0.0;
     }
-    let region = smoothstep(-0.22, 0.44, sat_fbm3(n * 4.8 + seed_off));
-    let mountain_coast = 0.28 + 0.72 * smoothstep(0.06, 0.34, slope_norm);
+    let region = smoothstep(-0.20, 0.42, sat_fbm3(n * 4.8 + seed_off));
+    let mountain_coast = 0.30 + 0.70 * smoothstep(0.05, 0.32, slope_norm);
     let strength = fjord_lat * coast_band * region * mountain_coast;
     if strength <= 0.002 {
         return 0.0;
     }
 
-    let warp = Vec3::new(
-        sat_noise3(n * 34.0 + seed_off),
-        sat_noise3(n * 34.0 + seed_off + Vec3::new(11.3, 5.7, 2.9)),
-        sat_noise3(n * 34.0 + seed_off + Vec3::new(4.1, 13.9, 8.3)),
+    let up_ref = if n.y.abs() > 0.98 { Vec3::X } else { Vec3::Y };
+    let east = up_ref.cross(n).normalize_or(Vec3::X);
+    let north = n.cross(east).normalize_or(Vec3::Y);
+    let s_len = (slope_en[0] * slope_en[0] + slope_en[1] * slope_en[1]).sqrt();
+    let (sx, sy) = if s_len > 1e-3 {
+        (slope_en[0] / s_len, slope_en[1] / s_len)
+    } else {
+        (1.0, 0.0)
+    };
+    let inland_dir = (east * sx + north * sy).normalize_or(east);
+    let coast_dir = n.cross(inland_dir).normalize_or(north);
+
+    let warp_macro = Vec3::new(
+        sat_fbm3(n * 38.0 + seed_off),
+        sat_fbm3(n * 38.0 + seed_off + Vec3::new(11.3, 5.7, 2.9)),
+        sat_fbm3(n * 38.0 + seed_off + Vec3::new(4.1, 13.9, 8.3)),
     );
-    let q = n + warp * 0.011;
-    let ch1 = 1.0 - smoothstep(0.0, 0.24, sat_noise3(q * 58.0 + seed_off * 0.7).abs());
-    let ch2 = 1.0
-        - smoothstep(
-            0.0,
-            0.22,
-            sat_noise3(q * 124.0 + seed_off * 1.3 + Vec3::new(7.1, 2.3, 9.7)).abs(),
-        );
-    let fjord_cut = ch1.max(ch2 * 0.72);
-    let skerry = smoothstep(0.16, 0.60, sat_fbm3(q * 92.0 + seed_off * 1.1));
-    (skerry * 270.0 * (1.0 - fjord_cut * 0.85) - fjord_cut * 440.0) * strength
+    let warp_rock = Vec3::new(
+        sat_noise3(n * 115.0 + seed_off * 1.4),
+        sat_noise3(n * 115.0 + seed_off * 1.4 + Vec3::new(7.7, 3.1, 12.5)),
+        sat_noise3(n * 115.0 + seed_off * 1.4 + Vec3::new(15.2, 9.4, 2.1)),
+    );
+    let q = n + warp_macro * 0.0068 + warp_rock * 0.0020;
+
+    let q_main = stretch_along(q, inland_dir, 0.78);
+    let trough_main = smoothstep(0.05, -0.44, sat_fbm3(q_main * 52.0 + seed_off * 0.7));
+
+    let b1_dir = (inland_dir * 0.788 + coast_dir * 0.616).normalize_or(inland_dir);
+    let b2_dir = (inland_dir * 0.788 - coast_dir * 0.616).normalize_or(inland_dir);
+    let q_b1 = stretch_along(q, b1_dir, 0.75);
+    let q_b2 = stretch_along(q, b2_dir, 0.75);
+    let trough_b1 = smoothstep(
+        -0.04,
+        -0.48,
+        sat_fbm3(q_b1 * 74.0 + seed_off * 1.1 + Vec3::new(7.1, 2.3, 9.7)),
+    );
+    let trough_b2 = smoothstep(
+        -0.04,
+        -0.48,
+        sat_fbm3(q_b2 * 74.0 + seed_off * 1.3 + Vec3::new(14.3, 8.9, 3.1)),
+    );
+    let branch_trough = trough_b1.max(trough_b2);
+
+    let rock_jag = sat_fbm3(q * 138.0 + seed_off * 1.6) * 0.58
+        + sat_noise3(q * 260.0 + seed_off * 2.2) * 0.42;
+    let fjord_cut = (trough_main + branch_trough * 0.65 + rock_jag * 0.14 * trough_main.max(branch_trough))
+        .clamp(0.0, 1.25);
+
+    let offshore_mask = smoothstep(-290.0, -30.0, raw_elev) * (1.0 - smoothstep(12.0, 95.0, raw_elev));
+    let skerry_n = sat_fbm3(q * 88.0 + seed_off * 1.2) + 0.40 * sat_noise3(q * 195.0 + seed_off * 1.9);
+    let skerry = smoothstep(0.16, 0.52, skerry_n) * offshore_mask;
+
+    (skerry * 255.0 * (1.0 - trough_main * 0.88) - fjord_cut * 490.0) * strength
 }
 
 fn highland_lake_fractal_delta_m(n: Vec3, base_lake_sdf: f32, seed_off: Vec3) -> f32 {
@@ -1236,22 +1606,30 @@ fn shade_surface_sample(
     let lake_sdf = s.lake_depth;
     let lake_depth_pos = lake_sdf.max(0.0);
     let lake_mask = smoothstep(0.0, lake_fw * 0.95, lake_sdf);
-    let lake_shore = if lake_sdf > 0.0 {
-        (1.0 - smoothstep(lake_fw * 0.35, lake_fw * 1.75, lake_sdf))
-            * smoothstep(0.0, lake_fw * 0.45, lake_sdf)
+    let dry_sdf = s.elev.min(-lake_sdf);
+    let dry_fw = coast_fw.max(lake_fw);
+    let unified_shore = if dry_sdf > 0.0 {
+        (1.0 - smoothstep(dry_fw * 0.35, dry_fw * 1.75, dry_sdf))
+            * smoothstep(0.0, dry_fw * 0.45, dry_sdf)
     } else {
         0.0
     };
 
     let mut color = match style {
-        ExportVisualStyle::BlankOutline { fill_water_blue } => {
-            let shore = coast_stroke.max(lake_shore * land_mask);
-            let water_col = if fill_water_blue {
+        ExportVisualStyle::BlankOutline(layers) => {
+            let shore = if layers.coastlines {
+                if layers.lakes { unified_shore } else { coast_stroke }
+            } else {
+                0.0
+            };
+            let water_col = if layers.fill_water_blue {
                 srgb_to_lin(198.0 / 255.0, 228.0 / 255.0, 246.0 / 255.0)
             } else {
                 Vec3::ONE
             };
-            let base = water_col.lerp(Vec3::ONE, land_mask).lerp(water_col, lake_mask * land_mask);
+            let base = water_col
+                .lerp(Vec3::ONE, land_mask)
+                .lerp(water_col, if layers.lakes { lake_mask * land_mask } else { 0.0 });
             base.lerp(Vec3::ZERO, shore)
         }
         ExportVisualStyle::GoogleMaps => {
@@ -1273,8 +1651,7 @@ fn shade_surface_sample(
             let hill = compute_hillshade(s.slope_e, s.slope_n, 0.65);
             let mut c = ocean_col.lerp(land_col * hill, land_mask);
             c = c.lerp(gm_ocean, lake_mask * land_mask);
-            let shore = coast_stroke.max(lake_shore * land_mask);
-            c.lerp(srgb_to_lin(0.45, 0.62, 0.70), shore * 0.78)
+            c.lerp(srgb_to_lin(0.45, 0.62, 0.70), unified_shore * 0.78)
         }
         ExportVisualStyle::TopographicAtlas => {
             let sea_col = topo_bathymetry(s.elev);
@@ -1284,8 +1661,7 @@ fn shade_surface_sample(
             let land_hill = compute_hillshade(s.slope_e, s.slope_n, 1.85);
             let mut c = (sea_col * sea_hill).lerp(land_col * land_hill, land_mask);
             c = c.lerp(lake_col * (1.0 + (sea_hill - 1.0) * 0.45), lake_mask * land_mask);
-            let shore = coast_stroke.max(lake_shore * land_mask);
-            c.lerp(paper_ink, shore * 0.78)
+            c.lerp(paper_ink, unified_shore * 0.78)
         }
         ExportVisualStyle::Satellite => {
             let n = Vec3::new(
@@ -1371,6 +1747,16 @@ fn shade_surface_sample(
                         .lerp(k * (0.82 + 0.18 * hill), land_mask)
                         .lerp(paper_ink, coast_stroke * 0.78)
                 }
+                7 => {
+                    let sea_col = srgb_to_lin(0.755, 0.865, 0.930);
+                    let bhue = s.basin_hue.clamp(0.0, 1.0);
+                    let basin_col = hsv_to_lin(bhue, 0.46, 0.86) * (0.88 + 0.16 * (hill - 0.68));
+                    let mut c = sea_col.lerp(basin_col, land_mask);
+                    c = c.lerp(srgb_to_lin(0.26, 0.56, 0.78), lake_mask * land_mask);
+                    let divide = smoothstep(0.35, 0.82, s.is_divide) * land_mask;
+                    c = c.lerp(paper_ink, divide * 0.72);
+                    c.lerp(paper_ink, coast_stroke * 0.80)
+                }
                 _ => {
                     let warm_cur = srgb_to_lin(0.92, 0.36, 0.20);
                     let neut_cur = srgb_to_lin(0.24, 0.48, 0.68);
@@ -1408,6 +1794,375 @@ fn shade_surface_sample(
     let g = (color.y.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
     let b = (color.z.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
     [r, g, b]
+}
+
+/// Extracts watertight 0-crossing contour polylines on the spherical icosphere mesh
+/// (used for vector Coastline and Lake shoreline SVG / GeoJSON exports).
+fn extract_iso_polylines(world: &World, field: &[f32]) -> Vec<Vec<Vec3>> {
+    let positions = &world.physical.positions;
+    if field.len() != positions.len() {
+        return Vec::new();
+    }
+
+    // Key an interpolated edge point deterministically by ordered vertex pair `(min, max)`.
+    let mut edge_pts: HashMap<(u32, u32), Vec3> = HashMap::new();
+    let mut adj: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+
+    for &[a, b, c] in &world.physical.triangles {
+        let verts = [a, b, c];
+        let vals = [field[a as usize], field[b as usize], field[c as usize]];
+        let mut crossings: Vec<(u32, u32)> = Vec::with_capacity(2);
+        for k in 0..3 {
+            let u = verts[k];
+            let v = verts[(k + 1) % 3];
+            let fu = vals[k];
+            let fv = vals[(k + 1) % 3];
+            if (fu > 0.0) != (fv > 0.0) {
+                let key = if u < v { (u, v) } else { (v, u) };
+                edge_pts.entry(key).or_insert_with(|| {
+                    let denom = (fv - fu).abs().max(1e-6);
+                    let t = (0.0 - fu).abs() / denom;
+                    positions[u as usize]
+                        .lerp(positions[v as usize], t.clamp(0.0, 1.0))
+                        .normalize_or(positions[u as usize])
+                });
+                crossings.push(key);
+            }
+        }
+        if crossings.len() == 2 {
+            let e0 = crossings[0];
+            let e1 = crossings[1];
+            adj.entry(e0).or_default().push(e1);
+            adj.entry(e1).or_default().push(e0);
+        }
+    }
+
+    let mut visited: HashMap<(u32, u32), bool> = HashMap::with_capacity(adj.len());
+    let mut polylines: Vec<Vec<Vec3>> = Vec::new();
+    let mut keys: Vec<(u32, u32)> = adj.keys().copied().collect();
+    keys.sort_unstable();
+
+    for start in keys {
+        if visited.get(&start).copied().unwrap_or(false) {
+            continue;
+        }
+        visited.insert(start, true);
+        let mut chain = vec![edge_pts[&start]];
+        let mut cur = start;
+        loop {
+            let next_opt = adj.get(&cur).and_then(|nbrs| {
+                nbrs.iter()
+                    .copied()
+                    .find(|n| !visited.get(n).copied().unwrap_or(false))
+            });
+            if let Some(next) = next_opt {
+                visited.insert(next, true);
+                chain.push(edge_pts[&next]);
+                cur = next;
+            } else {
+                // Close loop if `cur` connects directly back to `start`.
+                if chain.len() >= 3
+                    && adj
+                        .get(&cur)
+                        .is_some_and(|nbrs| nbrs.contains(&start))
+                {
+                    chain.push(edge_pts[&start]);
+                }
+                break;
+            }
+        }
+        if chain.len() >= 2 {
+            polylines.push(chain);
+        }
+    }
+
+    polylines
+}
+
+/// Exports a clean, layered vector SVG atlas (ocean frame, coastlines, lakes, rivers, volcanoes, labels)
+/// projected in the active `FlatProjection` and `central_meridian_rad` for Illustrator / Inkscape.
+#[allow(clippy::too_many_arguments)]
+pub fn export_vector_svg(
+    world: &World,
+    path: &Path,
+    projection: FlatProjection,
+    central_meridian_rad: f32,
+    width: u32,
+    height: u32,
+    include_rivers: bool,
+    include_labels: bool,
+) -> Result<(), ExportError> {
+    if width < 64 || height < 64 {
+        return Err(ExportError::InvalidDimensions(width, height));
+    }
+    let sea_level = world.hydrology_config.sea_level_offset_m;
+    let max_x = PI;
+    let max_y = projection.max_y();
+    let w_f = width as f32;
+    let h_f = height as f32;
+
+    let project_pt = |p: Vec3| -> (f32, f32, f32) {
+        let (lat, lon) = vec3_to_lat_lon(p);
+        let map_lon = wrap_longitude(lon - central_meridian_rad);
+        let xy = projection.forward(lat, map_lon);
+        let sx = (xy.x / max_x * 0.5 + 0.5) * w_f;
+        let sy = (0.5 - xy.y / max_y * 0.5) * h_f;
+        (sx, sy, map_lon)
+    };
+
+    let coast_field: Vec<f32> = world
+        .physical
+        .elevation
+        .iter()
+        .map(|&z| z - sea_level)
+        .collect();
+    let coastlines = extract_iso_polylines(world, &coast_field);
+    let lakes = if world.hydrology.lake_shore_sdf.len() == world.physical.positions.len() {
+        extract_iso_polylines(world, &world.hydrology.lake_shore_sdf)
+    } else {
+        Vec::new()
+    };
+
+    let mut out = BufWriter::new(File::create(path)?);
+    writeln!(
+        out,
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">
+  <rect id="background" width="100%" height="100%" fill="#FFFFFF"/>"##
+    )?;
+
+    let write_polylines = |out: &mut BufWriter<File>,
+                           id: &str,
+                           stroke: &str,
+                           stroke_w: f32,
+                           lines: &[Vec<Vec3>]|
+     -> Result<(), ExportError> {
+        writeln!(
+            out,
+            r#"  <g id="{id}" fill="none" stroke="{stroke}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round">"#
+        )?;
+        for line in lines {
+            let mut d = String::new();
+            let mut prev_lon: Option<f32> = None;
+            for &p in line {
+                let (sx, sy, map_lon) = project_pt(p);
+                let seam_jump = prev_lon.is_some_and(|pl| (map_lon - pl).abs() > PI * 0.85);
+                if prev_lon.is_none() || seam_jump {
+                    d.push_str(&format!("M{sx:.1},{sy:.1} "));
+                } else {
+                    d.push_str(&format!("L{sx:.1},{sy:.1} "));
+                }
+                prev_lon = Some(map_lon);
+            }
+            if !d.is_empty() {
+                writeln!(out, r#"    <path d="{d}"/>"#)?;
+            }
+        }
+        writeln!(out, "  </g>")?;
+        Ok(())
+    };
+
+    write_polylines(&mut out, "coastlines", "#181A1C", 1.15, &coastlines)?;
+    write_polylines(&mut out, "lakes", "#2E6D9E", 0.95, &lakes)?;
+
+    if include_rivers && !world.hydrology.rivers.is_empty() {
+        writeln!(
+            out,
+            r##"  <g id="rivers" fill="none" stroke="#3A86C8" stroke-linecap="round" stroke-linejoin="round">"##
+        )?;
+        for river in &world.hydrology.rivers {
+            if river.points.len() < 2 {
+                continue;
+            }
+            let sw = (0.45 + (river.max_flux / 40_000.0).sqrt() * 1.15).clamp(0.45, 2.2);
+            let mut d = String::new();
+            for (idx, pt) in river.points.iter().enumerate() {
+                let seam_jump = idx > 0
+                    && river_segment_crosses_seam(
+                        river.points[idx - 1],
+                        *pt,
+                        central_meridian_rad,
+                    );
+                let xy = projection.forward_centered(pt.lat_rad, pt.lon_rad, central_meridian_rad);
+                let sx = (xy.x / max_x * 0.5 + 0.5) * w_f;
+                let sy = (0.5 - xy.y / max_y * 0.5) * h_f;
+                if idx == 0 || seam_jump {
+                    d.push_str(&format!("M{sx:.1},{sy:.1} "));
+                } else {
+                    d.push_str(&format!("L{sx:.1},{sy:.1} "));
+                }
+            }
+            if !d.is_empty() {
+                writeln!(out, r#"    <path stroke-width="{sw:.2}" d="{d}"/>"#)?;
+            }
+        }
+        writeln!(out, "  </g>")?;
+    }
+
+    if include_labels && !world.labels.is_empty() {
+        writeln!(
+            out,
+            r##"  <g id="labels" font-family="sans-serif" text-anchor="middle" fill="#181A1C">"##
+        )?;
+        for lbl in world.labels.iter().take(120) {
+            let xy = projection.forward_centered(lbl.lat_rad, lbl.lon_rad, central_meridian_rad);
+            let sx = (xy.x / max_x * 0.5 + 0.5) * w_f;
+            let sy = (0.5 - xy.y / max_y * 0.5) * h_f;
+            let escaped = lbl
+                .text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            writeln!(
+                out,
+                r#"    <text x="{sx:.1}" y="{sy:.1}" font-size="11">{escaped}</text>"#
+            )?;
+        }
+        writeln!(out, "  </g>")?;
+    }
+
+    writeln!(out, "</svg>")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Exports standard RFC 7946 GeoJSON (`FeatureCollection` in WGS84 `[lon_deg, lat_deg]`)
+/// containing coastlines, lakes, rivers, volcanoes, and physical map labels for QGIS / MapLibre.
+pub fn export_geojson(world: &World, path: &Path) -> Result<(), ExportError> {
+    let sea_level = world.hydrology_config.sea_level_offset_m;
+    let coast_field: Vec<f32> = world
+        .physical
+        .elevation
+        .iter()
+        .map(|&z| z - sea_level)
+        .collect();
+    let coastlines = extract_iso_polylines(world, &coast_field);
+    let lakes = if world.hydrology.lake_shore_sdf.len() == world.physical.positions.len() {
+        extract_iso_polylines(world, &world.hydrology.lake_shore_sdf)
+    } else {
+        Vec::new()
+    };
+
+    let mut out = BufWriter::new(File::create(path)?);
+    write!(out, "{{\"type\":\"FeatureCollection\",\"features\":[")?;
+    let mut first = true;
+
+    let write_line = |out: &mut BufWriter<File>,
+                      first: &mut bool,
+                      props: &str,
+                      coords: &[[f32; 2]]|
+     -> Result<(), ExportError> {
+        if coords.len() < 2 {
+            return Ok(());
+        }
+        if !*first {
+            write!(out, ",")?;
+        }
+        *first = false;
+        write!(
+            out,
+            "{{\"type\":\"Feature\",\"properties\":{{{props}}},\"geometry\":{{\"type\":\"LineString\",\"coordinates\":["
+        )?;
+        for (i, &[lon, lat]) in coords.iter().enumerate() {
+            if i > 0 {
+                write!(out, ",")?;
+            }
+            write!(out, "[{lon:.4},{lat:.4}]")?;
+        }
+        write!(out, "]}}}}")?;
+        Ok(())
+    };
+
+    for line in coastlines {
+        let coords: Vec<[f32; 2]> = line
+            .into_iter()
+            .map(|p| {
+                let (lat, lon) = vec3_to_lat_lon(p);
+                [lon.to_degrees(), lat.to_degrees()]
+            })
+            .collect();
+        write_line(&mut out, &mut first, "\"kind\":\"coastline\"", &coords)?;
+    }
+
+    for line in lakes {
+        let coords: Vec<[f32; 2]> = line
+            .into_iter()
+            .map(|p| {
+                let (lat, lon) = vec3_to_lat_lon(p);
+                [lon.to_degrees(), lat.to_degrees()]
+            })
+            .collect();
+        write_line(&mut out, &mut first, "\"kind\":\"lake\"", &coords)?;
+    }
+
+    for river in &world.hydrology.rivers {
+        if river.points.len() < 2 {
+            continue;
+        }
+        let coords: Vec<[f32; 2]> = river
+            .points
+            .iter()
+            .map(|pt| [pt.lon_rad.to_degrees(), pt.lat_rad.to_degrees()])
+            .collect();
+        let props = format!(
+            "\"kind\":\"river\",\"max_flux\":{:.1},\"stream_order\":{}",
+            river.max_flux, river.stream_order
+        );
+        write_line(&mut out, &mut first, &props, &coords)?;
+    }
+
+    for v in &world.tectonics.volcanoes {
+        if v.peak_elevation_m <= sea_level {
+            continue;
+        }
+        let (lat, lon) = vec3_to_lat_lon(v.pos);
+        if !first {
+            write!(out, ",")?;
+        }
+        first = false;
+        write!(
+            out,
+            "{{\"type\":\"Feature\",\"properties\":{{\"kind\":\"volcano\",\"elevation_m\":{:.1}}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{:.4},{:.4}]}}}}",
+            v.peak_elevation_m - sea_level,
+            lon.to_degrees(),
+            lat.to_degrees()
+        )?;
+    }
+
+    for lbl in &world.labels {
+        if !first {
+            write!(out, ",")?;
+        }
+        first = false;
+        write!(
+            out,
+            "{{\"type\":\"Feature\",\"properties\":{{\"kind\":\"label\",\"category\":\"{}\",\"text\":\"{}\",\"priority\":{:.1}}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{:.4},{:.4}]}}}}",
+            json_escape(lbl.category.label()),
+            json_escape(&lbl.text),
+            lbl.priority,
+            lbl.lon_rad.to_degrees(),
+            lbl.lat_rad.to_degrees()
+        )?;
+    }
+
+    writeln!(out, "]}}")?;
+    out.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1491,9 +2246,7 @@ mod tests {
 
         let cfg = ProjectionExportConfig {
             projection: FlatProjection::Equirectangular,
-            style: ExportVisualStyle::BlankOutline {
-                fill_water_blue: false,
-            },
+            style: ExportVisualStyle::blank_outline(false),
             width: 256,
             height: 128,
             include_rivers: false,
@@ -1545,9 +2298,7 @@ mod tests {
 
         // Verify optional light-blue water fill (#C6E4F6) keeps land white and outlines black.
         let cfg_blue = ProjectionExportConfig {
-            style: ExportVisualStyle::BlankOutline {
-                fill_water_blue: true,
-            },
+            style: ExportVisualStyle::blank_outline(true),
             ..cfg
         };
         let out_blue = tmp_dir.join("outline_blue.png");
@@ -1568,6 +2319,65 @@ mod tests {
             }
         }
         assert!(blue_px > 5000, "Expected light-blue water fill pixels, got {blue_px}");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn layered_outline_png_and_vector_svg_geojson_exports_succeed() {
+        let world = World::with_level_and_config(2026_0707, 4, crate::TectonicConfig::fresh());
+        let tmp_dir = std::env::temp_dir().join("lithosphere_layered_vector_test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Composable Blue & White + Hypsometric Elevation + Contours + Divides + Graticule PNG
+        let cfg_hyp = ProjectionExportConfig {
+            projection: FlatProjection::EqualEarth,
+            style: ExportVisualStyle::BlankOutline(OutlineExportLayers {
+                fill_water_blue: true,
+                bathymetry_bands: true,
+                elevation_mode: OutlineElevationMode::HypsometricTint,
+                coastlines: true,
+                lakes: true,
+                watershed_divides: true,
+                plate_boundaries: true,
+                graticule: true,
+                volcanoes: true,
+            }),
+            width: 256,
+            height: 128,
+            include_rivers: true,
+            show_plate_boundaries: true,
+            dark_background: false,
+            central_meridian_rad: 0.0,
+        };
+        let out_png = tmp_dir.join("layered_hypsometric.png");
+        export_projection_png(&world, &out_png, &cfg_hyp).expect("export layered PNG");
+        assert!(fs::metadata(&out_png).unwrap().len() > 1000);
+
+        // 2. Layered Vector SVG Export
+        let out_svg = tmp_dir.join("atlas.svg");
+        export_vector_svg(
+            &world,
+            &out_svg,
+            FlatProjection::WinkelTripel,
+            0.0,
+            1024,
+            512,
+            true,
+            true,
+        )
+        .expect("export SVG");
+        let svg_str = fs::read_to_string(&out_svg).unwrap();
+        assert!(svg_str.contains("<svg") && svg_str.contains("id=\"coastlines\""));
+
+        // 3. RFC 7946 GeoJSON Export
+        let out_geo = tmp_dir.join("gis.geojson");
+        export_geojson(&world, &out_geo).expect("export GeoJSON");
+        let geo_str = fs::read_to_string(&out_geo).unwrap();
+        assert!(geo_str.starts_with("{\"type\":\"FeatureCollection\",\"features\":["));
+        assert!(geo_str.contains("\"kind\":\"coastline\""));
+        assert!(geo_str.trim_end().ends_with("]}"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -1051,6 +1051,7 @@ pub fn step_tectonics(
 
     // Broaden Himalayan / Tibetan Plateau uplift 2 rings outward across BOTH colliding continents
     // so continental collisions raise a solid highland belt rather than a hollow double-wall.
+    let mut foreland_cells: Vec<(usize, usize, f32)> = Vec::new();
     for &(cell_i, boost) in &cont_collision_world {
         for &nbr in &planet.neighbors[cell_i] {
             if nbr != NO_NEIGHBOR {
@@ -1066,11 +1067,35 @@ pub fn step_tectonics(
                                 && next_crust_type[n2] == CrustType::Continental
                             {
                                 ref_elev_delta.push((n2pidx, next_ref_idx[n2], boost * 0.24));
+                                for &nbr3 in &planet.neighbors[n2] {
+                                    if nbr3 != NO_NEIGHBOR {
+                                        let n3 = nbr3 as usize;
+                                        let n3pidx = next_plate_idx[n3];
+                                        if n3pidx != usize::MAX
+                                            && next_crust_type[n3] == CrustType::Continental
+                                            && next_elevation[n3] > 260.0
+                                            && next_elevation[n3] < 1100.0
+                                        {
+                                            foreland_cells.push((n3, n3pidx, boost));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+    // Deduplicate ring-3 flexural foreland basin subsidence (Indo-Gangetic Plain style) so each
+    // foreland cell subsides gently at most once per step and never drops below +150 m.
+    foreland_cells.sort_unstable_by_key(|&(cell, _, _)| cell);
+    foreland_cells.dedup_by_key(|entry| entry.0);
+    for (n3, n3pidx, boost) in foreland_cells {
+        let max_drop = (next_elevation[n3] - 150.0).max(0.0);
+        let drop = (boost * 0.06).min(18.0).min(max_drop);
+        if drop > 0.1 {
+            ref_elev_delta.push((n3pidx, next_ref_idx[n3], -drop));
         }
     }
 

@@ -24,6 +24,10 @@ pub enum LabelCategory {
     SeaOrLake,
     River,
     Volcano,
+    MountainRange,
+    DesertOrPlateau,
+    BayOrStrait,
+    IslandOrPeninsula,
     Country,
     City,
 }
@@ -36,6 +40,10 @@ impl LabelCategory {
             Self::SeaOrLake => "Seas & Lakes",
             Self::River => "Rivers",
             Self::Volcano => "Volcanoes",
+            Self::MountainRange => "Mountain Ranges",
+            Self::DesertOrPlateau => "Deserts & Plateaus",
+            Self::BayOrStrait => "Bays & Straits",
+            Self::IslandOrPeninsula => "Islands & Peninsulas",
             Self::Country => "Countries",
             Self::City => "Cities",
         }
@@ -303,6 +311,258 @@ pub fn extract_physical_labels(
             priority: 340.0 + (v.peak_elevation_m / 40.0).clamp(0.0, 220.0),
             min_zoom,
         });
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Mountain Ranges (connected alpine ridgelines `elev > sea + 1650 m`)
+    // ------------------------------------------------------------------------
+    let is_mountain = |i: usize| -> bool {
+        planet.elevation[i] > sea_level + 1650.0 && !is_lake(i)
+    };
+    let mut mtn_comps = connected_components(n, &planet.neighbors, is_mountain);
+    mtn_comps.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+    let min_mtn_cells = (7.0 * level_area_scale).round() as usize;
+    let mut mtn_anchors: Vec<Vec3> = Vec::new();
+    let min_mtn_sep = 16.0_f32.to_radians().cos();
+    for comp in &mtn_comps {
+        if comp.len() < min_mtn_cells || mtn_anchors.len() >= 18 {
+            break;
+        }
+        let anchor_idx = pole_of_inaccessibility(comp, planet, is_mountain);
+        let pos = planet.positions[anchor_idx];
+        if mtn_anchors.iter().any(|&a| a.dot(pos) > min_mtn_sep) {
+            continue;
+        }
+        mtn_anchors.push(pos);
+        let (lat_rad, lon_rad) = vec3_to_lat_lon(pos);
+        let area_norm = comp.len() as f32 / level_area_scale;
+        let base = generate_unique_name(&mut rng, &mut used_names, NameStyle::Continent);
+        let text = if area_norm >= 36.0 {
+            format!("{} MOUNTAINS", base.to_uppercase())
+        } else if area_norm >= 16.0 {
+            format!("{} RANGE", base.to_uppercase())
+        } else {
+            format!("{base} Highlands")
+        };
+        labels.push(MapLabel {
+            text,
+            category: LabelCategory::MountainRange,
+            pos,
+            lat_rad,
+            lon_rad,
+            priority: 520.0 + area_norm * 3.5,
+            min_zoom: if area_norm >= 28.0 { 1.15 } else { 1.85 },
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. Deserts & High Plateaus (arid Köppen components + high flat plateaus)
+    // ------------------------------------------------------------------------
+    let is_desert = |i: usize| -> bool {
+        let b = planet.biome.get(i).copied().unwrap_or(0);
+        planet.elevation[i] > sea_level && !is_lake(i) && (b == 4 || b == 5)
+    };
+    let mut desert_comps = connected_components(n, &planet.neighbors, is_desert);
+    desert_comps.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+    let min_desert_cells = (18.0 * level_area_scale).round() as usize;
+    let mut desert_anchors: Vec<Vec3> = Vec::new();
+    let min_desert_sep = 22.0_f32.to_radians().cos();
+    for comp in &desert_comps {
+        if comp.len() < min_desert_cells || desert_anchors.len() >= 12 {
+            break;
+        }
+        let anchor_idx = pole_of_inaccessibility(comp, planet, is_desert);
+        let pos = planet.positions[anchor_idx];
+        if desert_anchors.iter().any(|&a| a.dot(pos) > min_desert_sep) {
+            continue;
+        }
+        desert_anchors.push(pos);
+        let (lat_rad, lon_rad) = vec3_to_lat_lon(pos);
+        let area_norm = comp.len() as f32 / level_area_scale;
+        let base = generate_unique_name(&mut rng, &mut used_names, NameStyle::Continent);
+        let text = if area_norm >= 48.0 {
+            format!("{} DESERT", base.to_uppercase())
+        } else {
+            format!("{base} Desert")
+        };
+        labels.push(MapLabel {
+            text,
+            category: LabelCategory::DesertOrPlateau,
+            pos,
+            lat_rad,
+            lon_rad,
+            priority: 490.0 + area_norm * 2.5,
+            min_zoom: if area_norm >= 45.0 { 1.10 } else { 1.85 },
+        });
+    }
+
+    // High flat plateaus (`1200..2600 m` with low neighbor relief)
+    let is_plateau = |i: usize| -> bool {
+        let z = planet.elevation[i] - sea_level;
+        if !(1200.0..=2650.0).contains(&z) || is_lake(i) {
+            return false;
+        }
+        let mut max_diff = 0.0_f32;
+        for &nbr in &planet.neighbors[i] {
+            if nbr != NO_NEIGHBOR {
+                max_diff = max_diff.max((planet.elevation[nbr as usize] - planet.elevation[i]).abs());
+            }
+        }
+        max_diff < 520.0
+    };
+    let mut plat_comps = connected_components(n, &planet.neighbors, is_plateau);
+    plat_comps.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+    let min_plat_cells = (12.0 * level_area_scale).round() as usize;
+    for comp in plat_comps.iter().take(8) {
+        if comp.len() < min_plat_cells {
+            break;
+        }
+        let anchor_idx = pole_of_inaccessibility(comp, planet, is_plateau);
+        let pos = planet.positions[anchor_idx];
+        if desert_anchors.iter().any(|&a| a.dot(pos) > min_desert_sep) {
+            continue;
+        }
+        desert_anchors.push(pos);
+        let (lat_rad, lon_rad) = vec3_to_lat_lon(pos);
+        let area_norm = comp.len() as f32 / level_area_scale;
+        let base = generate_unique_name(&mut rng, &mut used_names, NameStyle::Continent);
+        labels.push(MapLabel {
+            text: format!("{base} Plateau"),
+            category: LabelCategory::DesertOrPlateau,
+            pos,
+            lat_rad,
+            lon_rad,
+            priority: 440.0 + area_norm * 2.2,
+            min_zoom: 1.95,
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. Bays, Gulfs & Straits (concave coastal water indentations & narrow channels)
+    // ------------------------------------------------------------------------
+    let mut bay_candidates: Vec<(usize, u8, bool)> = Vec::new();
+    for i in 0..n {
+        if planet.elevation[i] > sea_level || is_lake(i) {
+            continue;
+        }
+        let mut land_nbrs = 0u8;
+        let mut land_dirs: Vec<Vec3> = Vec::new();
+        for &nbr in &planet.neighbors[i] {
+            if nbr != NO_NEIGHBOR {
+                let ni = nbr as usize;
+                if planet.elevation[ni] > sea_level && !is_lake(ni) {
+                    land_nbrs += 1;
+                    land_dirs.push((planet.positions[ni] - planet.positions[i]).normalize_or_zero());
+                }
+            }
+        }
+        if land_nbrs >= 3 {
+            // If two opposing land neighbors flank this water cell, it's a Strait; otherwise a Bay/Gulf.
+            let mut is_strait = false;
+            for a in 0..land_dirs.len() {
+                for b in (a + 1)..land_dirs.len() {
+                    if land_dirs[a].dot(land_dirs[b]) < -0.55 {
+                        is_strait = true;
+                    }
+                }
+            }
+            bay_candidates.push((i, land_nbrs, is_strait));
+        }
+    }
+    bay_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut bay_anchors: Vec<Vec3> = Vec::new();
+    let min_bay_sep = 16.0_f32.to_radians().cos();
+    for (idx, score, is_strait) in bay_candidates {
+        if bay_anchors.len() >= 18 {
+            break;
+        }
+        let pos = planet.positions[idx];
+        if pos.y.abs() > 0.88 || bay_anchors.iter().any(|&a| a.dot(pos) > min_bay_sep) {
+            continue;
+        }
+        bay_anchors.push(pos);
+        let (lat_rad, lon_rad) = vec3_to_lat_lon(pos);
+        let base = generate_unique_name(&mut rng, &mut used_names, NameStyle::Ocean);
+        let text = if is_strait {
+            format!("{base} Strait")
+        } else if score >= 4 {
+            format!("Gulf of {base}")
+        } else {
+            format!("{base} Bay")
+        };
+        labels.push(MapLabel {
+            text,
+            category: LabelCategory::BayOrStrait,
+            pos,
+            lat_rad,
+            lon_rad,
+            priority: 310.0 + (score as f32) * 14.0,
+            min_zoom: 2.15,
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // 9. Small Islands / Archipelagos & Protruding Peninsulas
+    // ------------------------------------------------------------------------
+    let mut pen_anchors: Vec<Vec3> = Vec::new();
+    let min_pen_sep = 17.0_f32.to_radians().cos();
+    // Small islands below the major island threshold (`3..14` L6 cells)
+    let min_small_isle = (3.0 * level_area_scale).round() as usize;
+    for comp in &sorted_land {
+        if comp.len() >= min_island_cells || comp.len() < min_small_isle {
+            continue;
+        }
+        if pen_anchors.len() >= 14 {
+            break;
+        }
+        let anchor_idx = pole_of_inaccessibility(comp, planet, is_dry_land);
+        let pos = planet.positions[anchor_idx];
+        if pen_anchors.iter().any(|&a| a.dot(pos) > min_pen_sep) {
+            continue;
+        }
+        pen_anchors.push(pos);
+        let (lat_rad, lon_rad) = vec3_to_lat_lon(pos);
+        let base = generate_unique_name(&mut rng, &mut used_names, NameStyle::Continent);
+        labels.push(MapLabel {
+            text: format!("{base} Islands"),
+            category: LabelCategory::IslandOrPeninsula,
+            pos,
+            lat_rad,
+            lon_rad,
+            priority: 295.0 + (comp.len() as f32 / level_area_scale) * 4.0,
+            min_zoom: 2.35,
+        });
+    }
+    // Protruding coastal peninsulas/capes (`>= 4` ocean neighbors on dry land)
+    for i in 0..n {
+        if pen_anchors.len() >= 22 {
+            break;
+        }
+        if !is_dry_land(i) {
+            continue;
+        }
+        let ocean_nbrs = planet.neighbors[i]
+            .iter()
+            .filter(|&&nbr| nbr != NO_NEIGHBOR && planet.elevation[nbr as usize] <= sea_level)
+            .count();
+        if ocean_nbrs >= 4 {
+            let pos = planet.positions[i];
+            if pos.y.abs() > 0.85 || pen_anchors.iter().any(|&a| a.dot(pos) > min_pen_sep) {
+                continue;
+            }
+            pen_anchors.push(pos);
+            let (lat_rad, lon_rad) = vec3_to_lat_lon(pos);
+            let base = generate_unique_name(&mut rng, &mut used_names, NameStyle::Continent);
+            labels.push(MapLabel {
+                text: format!("{base} Peninsula"),
+                category: LabelCategory::IslandOrPeninsula,
+                pos,
+                lat_rad,
+                lon_rad,
+                priority: 275.0,
+                min_zoom: 2.55,
+            });
+        }
     }
 
     // Deterministic priority-first ordering for fast 2D collision culling.

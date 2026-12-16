@@ -15,15 +15,16 @@ pub mod world;
 
 pub use climate::{ClimateConfig, ClimateDiagnostics, KoppenBiome, classify_koppen, simulate_climate};
 pub use export::{
-    ExportError, ExportVisualStyle, ProjectionExportConfig, SphereTriSampler, XyzTileExportConfig,
-    count_xyz_tiles, export_heightmap_16bit_png, export_heightmap_16bit_png_with_meridian,
-    export_projection_png, export_xyz_tiles,
+    ExportError, ExportVisualStyle, OutlineElevationMode, OutlineExportLayers,
+    ProjectionExportConfig, SphereTriSampler, XyzTileExportConfig, count_xyz_tiles,
+    export_geojson, export_heightmap_16bit_png, export_heightmap_16bit_png_with_meridian,
+    export_projection_png, export_vector_svg, export_xyz_tiles,
 };
 pub use geography::{LabelCategory, MapLabel, extract_physical_labels};
 pub use hydrology::{
-    HydrologyConfig, HydrologyData, RiverPoint, RiverPolyline, priority_flood_fill,
-    river_segment_crosses_antimeridian, river_segment_crosses_seam, run_hydrology_pass_1,
-    run_hydrology_pass_2,
+    HydrologyConfig, HydrologyData, LakeKind, Lithology, RiverPoint, RiverPolyline,
+    priority_flood_fill, river_segment_crosses_antimeridian, river_segment_crosses_seam,
+    run_hydrology_pass_1, run_hydrology_pass_2,
 };
 pub use overrides::{OverrideLayer, PaintBrushTool};
 pub use project::{

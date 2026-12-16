@@ -33,6 +33,16 @@ pub const ROBINSON_PDFE: [f32; 19] = [
 /// Robinson vertical scale factor (`1.3523 / 0.8487`) when horizontal equator half-width is `PI`.
 pub const ROBINSON_Y_SCALE: f32 = 1.3523 / 0.8487;
 
+/// Equal Earth normalization factor so equator half-width equals `PI` (`(3 * A1) / (2 * sqrt(3))`).
+pub const EQUAL_EARTH_NORM: f32 = 1.160_702_6;
+/// Equal Earth maximum `|y|` extent at `±90°` in radian-scale map coordinates.
+pub const EQUAL_EARTH_MAX_Y: f32 = 1.529_064;
+
+/// Winkel Tripel normalization factor so equator half-width equals `PI` (`PI / (1 + PI/2)`).
+pub const WINKEL_TRIPEL_NORM: f32 = 1.222_030_2;
+/// Winkel Tripel maximum `|y|` extent at `±90°` in radian-scale map coordinates.
+pub const WINKEL_TRIPEL_MAX_Y: f32 = 1.919_560_5;
+
 /// Supported live 2D flat map projections (Section 6.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlatProjection {
@@ -41,14 +51,18 @@ pub enum FlatProjection {
     Equirectangular,
     Robinson,
     Mollweide,
+    EqualEarth,
+    WinkelTripel,
 }
 
 impl FlatProjection {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::WebMercator,
         Self::Equirectangular,
         Self::Robinson,
         Self::Mollweide,
+        Self::EqualEarth,
+        Self::WinkelTripel,
     ];
 
     /// Shader uniform ID matching `shaders/planet.wgsl`.
@@ -58,6 +72,8 @@ impl FlatProjection {
             Self::Equirectangular => 1,
             Self::Robinson => 2,
             Self::Mollweide => 3,
+            Self::EqualEarth => 4,
+            Self::WinkelTripel => 5,
         }
     }
 
@@ -67,6 +83,8 @@ impl FlatProjection {
             Self::Equirectangular => "Equirectangular",
             Self::Robinson => "Robinson",
             Self::Mollweide => "Mollweide",
+            Self::EqualEarth => "Equal Earth",
+            Self::WinkelTripel => "Winkel Tripel",
         }
     }
 
@@ -76,6 +94,8 @@ impl FlatProjection {
             Self::Equirectangular => "Equirect",
             Self::Robinson => "Robinson",
             Self::Mollweide => "Mollweide",
+            Self::EqualEarth => "Eq. Earth",
+            Self::WinkelTripel => "Winkel",
         }
     }
 
@@ -86,6 +106,8 @@ impl FlatProjection {
             Self::Equirectangular => FRAC_PI_2,
             Self::Robinson => ROBINSON_Y_SCALE,
             Self::Mollweide => FRAC_PI_2,
+            Self::EqualEarth => EQUAL_EARTH_MAX_Y,
+            Self::WinkelTripel => WINKEL_TRIPEL_MAX_Y,
         }
     }
 
@@ -109,6 +131,34 @@ impl FlatProjection {
                 let theta = solve_mollweide_theta(lat_rad.clamp(-FRAC_PI_2, FRAC_PI_2));
                 let x = lon * theta.cos();
                 let y = FRAC_PI_2 * theta.sin();
+                Vec2::new(x, y)
+            }
+            Self::EqualEarth => {
+                const A1: f32 = 1.340_264;
+                const A2: f32 = -0.081_106;
+                const A3: f32 = 0.000_893;
+                const A4: f32 = 0.003_796;
+                const SQRT3: f32 = 1.732_050_8;
+                const HALF_SQRT3: f32 = 0.866_025_4;
+                let lat = lat_rad.clamp(-FRAC_PI_2, FRAC_PI_2);
+                let theta = (HALF_SQRT3 * lat.sin()).clamp(-1.0, 1.0).asin();
+                let t2 = theta * theta;
+                let t6 = t2 * t2 * t2;
+                let t8 = t6 * t2;
+                let denom = A1 + 3.0 * A2 * t2 + 7.0 * A3 * t6 + 9.0 * A4 * t8;
+                let x = EQUAL_EARTH_NORM * (2.0 * SQRT3 * lon * theta.cos()) / (3.0 * denom);
+                let y = EQUAL_EARTH_NORM * theta * (A1 + A2 * t2 + A3 * t6 + A4 * t8);
+                Vec2::new(x, y)
+            }
+            Self::WinkelTripel => {
+                const COS_PHI1: f32 = 2.0 / PI;
+                let lat = lat_rad.clamp(-FRAC_PI_2, FRAC_PI_2);
+                let alpha = (lat.cos() * (0.5 * lon).cos()).clamp(-1.0, 1.0).acos();
+                let sinc = if alpha < 1e-5 { 1.0 } else { alpha.sin() / alpha };
+                let x = WINKEL_TRIPEL_NORM
+                    * 0.5
+                    * (lon * COS_PHI1 + (2.0 * lat.cos() * (0.5 * lon).sin()) / sinc);
+                let y = WINKEL_TRIPEL_NORM * 0.5 * (lat + lat.sin() / sinc);
                 Vec2::new(x, y)
             }
         }
@@ -180,6 +230,80 @@ impl FlatProjection {
                 };
                 let sin_lat = ((2.0 * theta + (2.0 * theta).sin()) / PI).clamp(-1.0, 1.0);
                 Some((sin_lat.asin(), lon))
+            }
+            Self::EqualEarth => {
+                const A1: f32 = 1.340_264;
+                const A2: f32 = -0.081_106;
+                const A3: f32 = 0.000_893;
+                const A4: f32 = 0.003_796;
+                const SQRT3: f32 = 1.732_050_8;
+                const HALF_SQRT3: f32 = 0.866_025_4;
+                if y.abs() > EQUAL_EARTH_MAX_Y + 1e-4 {
+                    return None;
+                }
+                let y_raw = y / EQUAL_EARTH_NORM;
+                let mut theta = (y_raw / A1).clamp(-1.05, 1.05);
+                for _ in 0..8 {
+                    let t2 = theta * theta;
+                    let t6 = t2 * t2 * t2;
+                    let t8 = t6 * t2;
+                    let f = theta * (A1 + A2 * t2 + A3 * t6 + A4 * t8) - y_raw;
+                    let df = A1 + 3.0 * A2 * t2 + 7.0 * A3 * t6 + 9.0 * A4 * t8;
+                    if df.abs() < 1e-6 {
+                        break;
+                    }
+                    theta = (theta - f / df).clamp(-1.06, 1.06);
+                }
+                let sin_lat = theta.sin() / HALF_SQRT3;
+                if sin_lat.abs() > 1.0 + 1e-3 {
+                    return None;
+                }
+                let t2 = theta * theta;
+                let t6 = t2 * t2 * t2;
+                let t8 = t6 * t2;
+                let denom = A1 + 3.0 * A2 * t2 + 7.0 * A3 * t6 + 9.0 * A4 * t8;
+                let x_scale = EQUAL_EARTH_NORM * (2.0 * SQRT3 * theta.cos()) / (3.0 * denom);
+                let max_x = x_scale * PI;
+                if x.abs() > max_x + 1e-4 || x_scale < 1e-5 {
+                    return None;
+                }
+                let lon = (x / x_scale).clamp(-PI, PI);
+                Some((sin_lat.clamp(-1.0, 1.0).asin(), lon))
+            }
+            Self::WinkelTripel => {
+                if y.abs() > WINKEL_TRIPEL_MAX_Y + 1e-4 || x.abs() > PI + 1e-4 {
+                    return None;
+                }
+                let mut lat = (y / WINKEL_TRIPEL_MAX_Y * FRAC_PI_2).clamp(-FRAC_PI_2, FRAC_PI_2);
+                let mut lon = x.clamp(-PI, PI);
+                let eps = 1e-4_f32;
+                for _ in 0..10 {
+                    let cur = Self::WinkelTripel.forward(lat, lon);
+                    let rx = cur.x - x;
+                    let ry = cur.y - y;
+                    if rx * rx + ry * ry < 1e-10 {
+                        break;
+                    }
+                    let d_lat = Self::WinkelTripel.forward((lat + eps).min(FRAC_PI_2), lon) - cur;
+                    let d_lon = Self::WinkelTripel.forward(lat, (lon + eps).min(PI)) - cur;
+                    let j00 = d_lat.x / eps;
+                    let j01 = d_lon.x / eps;
+                    let j10 = d_lat.y / eps;
+                    let j11 = d_lon.y / eps;
+                    let det = j00 * j11 - j01 * j10;
+                    if det.abs() < 1e-7 {
+                        break;
+                    }
+                    let step_lat = (j11 * rx - j01 * ry) / det;
+                    let step_lon = (-j10 * rx + j00 * ry) / det;
+                    lat = (lat - step_lat.clamp(-0.5, 0.5)).clamp(-FRAC_PI_2, FRAC_PI_2);
+                    lon = (lon - step_lon.clamp(-0.8, 0.8)).clamp(-PI, PI);
+                }
+                let check = Self::WinkelTripel.forward(lat, lon);
+                if check.distance_squared(xy) > 2.5e-3 {
+                    return None;
+                }
+                Some((lat, lon))
             }
         }
     }
@@ -386,6 +510,9 @@ pub struct SeamSplitVertex {
     pub wind_zonal: f32,
     /// Meridional (North-South) prevailing wind component (`-1..+1`).
     pub wind_meridional: f32,
+    /// Geomorphology & watershed metadata:
+    /// `[saline_or_playa (-1..+1), wetland_or_reef (0..1), basin_hue (0..1 or -1 sea), is_divide (0/1)]`.
+    pub geo_meta: [f32; 4],
 }
 
 /// Render-ready mesh derived from `PhysicalPlanet` with:
@@ -417,6 +544,7 @@ struct TriVert {
     is_locked: f32,
     wind_zonal: f32,
     wind_meridional: f32,
+    geo_meta: [f32; 4],
 }
 
 impl SeamSplitMesh {
@@ -444,16 +572,54 @@ impl SeamSplitMesh {
     }
 
     /// Builds a tear-free, pole-safe render mesh from a complete `World` centered on `central_meridian_rad`,
-    /// including smooth hillshade slopes, plate metadata, climate, biomes, lakes, and locked cells.
+    /// including smooth hillshade slopes, plate metadata, climate, biomes, lakes, geomorphology, and watersheds.
     pub fn from_world_with_meridian(world: &World, central_meridian_rad: f32) -> Self {
         let plate_colors = world.tectonics.plate_color_lookup();
-        Self::from_planet_full_with_meridian(
+        let n = world.physical.positions.len();
+        let sea_level = world.hydrology_config.sea_level_offset_m;
+        let geo_meta: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let kind = world
+                    .hydrology
+                    .lake_kind
+                    .get(i)
+                    .copied()
+                    .unwrap_or_default();
+                let sal = world.hydrology.lake_salinity.get(i).copied().unwrap_or(0.0);
+                let saline_or_playa = match kind {
+                    crate::hydrology::LakeKind::Playa => -sal.max(0.35),
+                    crate::hydrology::LakeKind::Saline => sal.max(0.20),
+                    _ => 0.0,
+                };
+                let wetland_or_reef = if world.physical.elevation[i] > sea_level {
+                    let w = world.hydrology.wetland_factor.get(i).copied().unwrap_or(0.0);
+                    let a = world.hydrology.alluvial_factor.get(i).copied().unwrap_or(0.0);
+                    w.max(a * 0.55)
+                } else {
+                    world.hydrology.reef_factor.get(i).copied().unwrap_or(0.0)
+                };
+                let bid = world.hydrology.basin_id.get(i).copied().unwrap_or(0);
+                let basin_hue = if bid == 0 {
+                    -1.0
+                } else {
+                    ((bid as f32) * 0.618_034 + 0.13).fract()
+                };
+                let is_divide = if world.hydrology.is_divide.get(i).copied().unwrap_or(false) {
+                    1.0
+                } else {
+                    0.0
+                };
+                [saline_or_playa, wetland_or_reef, basin_hue, is_divide]
+            })
+            .collect();
+        Self::from_planet_full_with_meridian_and_geo(
             &world.physical,
             &plate_colors,
             &world.climate_diag.current_anomaly_c,
             &world.hydrology.lake_shore_sdf,
             &world.overrides.locked_cells,
-            world.hydrology_config.sea_level_offset_m,
+            &geo_meta,
+            sea_level,
             central_meridian_rad,
         )
     }
@@ -486,6 +652,29 @@ impl SeamSplitMesh {
         current_anomaly_c: &[f32],
         lake_depth_m: &[f32],
         locked_cells: &[bool],
+        sea_level_offset_m: f32,
+        central_meridian_rad: f32,
+    ) -> Self {
+        Self::from_planet_full_with_meridian_and_geo(
+            planet,
+            plate_colors,
+            current_anomaly_c,
+            lake_depth_m,
+            locked_cells,
+            &[],
+            sea_level_offset_m,
+            central_meridian_rad,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_planet_full_with_meridian_and_geo(
+        planet: &PhysicalPlanet,
+        plate_colors: &HashMap<u16, f32>,
+        current_anomaly_c: &[f32],
+        lake_depth_m: &[f32],
+        locked_cells: &[bool],
+        geo_meta: &[[f32; 4]],
         sea_level_offset_m: f32,
         central_meridian_rad: f32,
     ) -> Self {
@@ -575,6 +764,7 @@ impl SeamSplitMesh {
                 is_locked: if locked_cells.get(i).copied().unwrap_or(false) { 1.0 } else { 0.0 },
                 wind_zonal,
                 wind_meridional,
+                geo_meta: geo_meta.get(i).copied().unwrap_or([0.0, 0.0, -1.0, 0.0]),
             }
         };
 
@@ -674,6 +864,12 @@ fn split_enclosing_pole(
                 is_locked: (a.is_locked + b.is_locked + c.is_locked) / 3.0,
                 wind_zonal: (a.wind_zonal + b.wind_zonal + c.wind_zonal) / 3.0,
                 wind_meridional: (a.wind_meridional + b.wind_meridional + c.wind_meridional) / 3.0,
+                geo_meta: [
+                    (a.geo_meta[0] + b.geo_meta[0] + c.geo_meta[0]) / 3.0,
+                    (a.geo_meta[1] + b.geo_meta[1] + c.geo_meta[1]) / 3.0,
+                    a.geo_meta[2],
+                    (a.geo_meta[3] + b.geo_meta[3] + c.geo_meta[3]) / 3.0,
+                ],
             };
             out[0] = [a, b, pole_v];
             out[1] = [b, c, pole_v];
@@ -797,6 +993,12 @@ fn clip_triangle_halfspace(tri: &[TriVert; 3], keep_east: bool) -> Vec<TriVert> 
             let is_locked = curr.is_locked + (next.is_locked - curr.is_locked) * t;
             let wind_zonal = curr.wind_zonal + (next.wind_zonal - curr.wind_zonal) * t;
             let wind_meridional = curr.wind_meridional + (next.wind_meridional - curr.wind_meridional) * t;
+            let geo_meta = [
+                curr.geo_meta[0] + (next.geo_meta[0] - curr.geo_meta[0]) * t,
+                curr.geo_meta[1] + (next.geo_meta[1] - curr.geo_meta[1]) * t,
+                if t < 0.5 { curr.geo_meta[2] } else { next.geo_meta[2] },
+                curr.geo_meta[3] + (next.geo_meta[3] - curr.geo_meta[3]) * t,
+            ];
             out.push(TriVert {
                 pos,
                 elev,
@@ -812,6 +1014,7 @@ fn clip_triangle_halfspace(tri: &[TriVert; 3], keep_east: bool) -> Vec<TriVert> 
                 is_locked,
                 wind_zonal,
                 wind_meridional,
+                geo_meta,
             });
         }
     }
@@ -926,6 +1129,7 @@ fn push_vert(
         is_locked: tv.is_locked,
         wind_zonal: tv.wind_zonal,
         wind_meridional: tv.wind_meridional,
+        geo_meta: tv.geo_meta,
     });
     idx
 }
@@ -1126,5 +1330,27 @@ mod tests {
             "Expected central meridian near ±180°, got {:.1}°",
             cm.to_degrees()
         );
+    }
+
+    #[test]
+    fn equal_earth_and_winkel_tripel_round_trip_accurately() {
+        for proj in [FlatProjection::EqualEarth, FlatProjection::WinkelTripel] {
+            for lat_deg in [-80, -45, -15, 0, 20, 55, 80] {
+                for lon_deg in [-170, -100, -30, 0, 45, 120, 170] {
+                    let lat = (lat_deg as f32).to_radians();
+                    let lon = (lon_deg as f32).to_radians();
+                    let xy = proj.forward(lat, lon);
+                    let (lat2, lon2) = proj
+                        .inverse(xy)
+                        .unwrap_or_else(|| panic!("{proj:?} inverse failed at ({lat_deg}, {lon_deg})"));
+                    assert!(
+                        (lat - lat2).abs() < 2e-3 && (lon - lon2).abs() < 2e-3,
+                        "{proj:?} round-trip mismatch at ({lat_deg}, {lon_deg}): got ({:.3}, {:.3})",
+                        lat2.to_degrees(),
+                        lon2.to_degrees()
+                    );
+                }
+            }
+        }
     }
 }
